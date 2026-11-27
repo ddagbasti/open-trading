@@ -1,0 +1,7 @@
+node_modules/
+dist/
+data/*.db
+data/*.db-*
+data/*.tmp
+.DS_Store
+Thumbs.db
