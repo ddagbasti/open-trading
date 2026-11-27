@@ -1,4 +1,5 @@
-import type { DrawingPoint, DrawingRecord } from '../../shared/types';
+import type { Candle, DrawingPoint, DrawingRecord } from '../../shared/types';
+import { logicalToTime, timeToLogical } from './drawingCoords';
 import { sanitizeDefaultStyleForSave, type FibLevelConfig } from './drawingTypes';
 
 /**
@@ -48,42 +49,79 @@ function deepCloneStyle(toolType: DrawingRecord['toolType'], style: Record<strin
   return copy;
 }
 
+export interface CloneDrawingOptions {
+  logScale?: boolean;
+  logPriceFactor?: number;
+  candles?: Candle[];
+}
+
 /**
  * Creates a visibly offset clone of an existing drawing record with a fresh ID and highest z-index.
+ * Preserves exact screen-space slope and height in both Linear and Logarithmic price scales,
+ * and shifts along logical bar indices when candle data is provided.
  */
 export function cloneDrawingRecord(
   source: DrawingRecord,
   existingDrawings: DrawingRecord[],
   barIntervalSec: number,
-  priceOffset: number
+  priceOffset: number,
+  options?: CloneDrawingOptions
 ): DrawingRecord {
   const now = Date.now();
   const maxZ = existingDrawings.reduce((max, d) => Math.max(max, d.zIndex), 0);
 
   const isVerticalOnly =
     source.toolType === 'vertical_line' || source.toolType === 'avp' || source.toolType === 'frvp';
-  const barShift = Math.max(barIntervalSec, 60) * (isVerticalOnly ? 3 : 2);
+  const shiftBars = isVerticalOnly ? 3 : 2;
+  const barShift = Math.max(barIntervalSec, 60) * shiftBars;
   const pShift =
     priceOffset !== 0 && Number.isFinite(priceOffset)
       ? priceOffset
       : Math.max(Math.abs(source.points[0]?.price ?? 1) * 0.01, 0.01);
 
+  const useLog = options?.logScale === true;
+  const logFactor =
+    options?.logPriceFactor && Number.isFinite(options.logPriceFactor) && options.logPriceFactor > 0
+      ? options.logPriceFactor
+      : 1.06;
+  const candles = options?.candles;
+
+  const shiftTime = (time: number): number => {
+    if (candles && candles.length > 0) {
+      const logical = timeToLogical(time, candles, barIntervalSec);
+      if (logical !== null) {
+        const shifted = logicalToTime(logical + shiftBars, candles, barIntervalSec);
+        if (shifted !== null) {
+          return shifted;
+        }
+      }
+    }
+    return time + barShift;
+  };
+
+  const shiftPrice = (price: number): number => {
+    if (useLog && price > 0) {
+      return price * logFactor;
+    }
+    return price > 0 ? Math.max(price * 0.0001, price + pShift) : price + pShift;
+  };
+
   const nextPoints: DrawingPoint[] = source.points.map((pt) => {
     if (source.toolType === 'horizontal_line') {
       return {
         time: pt.time,
-        price: pt.price > 0 ? Math.max(pt.price * 0.0001, pt.price + pShift) : pt.price + pShift,
+        price: shiftPrice(pt.price),
       };
     }
     if (isVerticalOnly) {
       return {
-        time: pt.time + barShift,
+        time: shiftTime(pt.time),
         price: pt.price,
       };
     }
     return {
-      time: pt.time + barShift,
-      price: pt.price > 0 ? Math.max(pt.price * 0.0001, pt.price + pShift) : pt.price + pShift,
+      time: shiftTime(pt.time),
+      price: shiftPrice(pt.price),
     };
   });
 

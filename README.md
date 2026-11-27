@@ -12,7 +12,7 @@ All drawings, templates, indicator configurations, watchlists, session state, an
 - **Engine:** TradingView Lightweight Charts v5 with custom `ISeriesPrimitive` 2D Canvas overlays.
 - **Chart Types:** Instant switching between **Candles** and **Line** charts.
 - **Themes:** TradingView-style **Dark** (default) and **Light** palettes.
-- **Price Scales:** Per-symbol persistent **Logarithmic (`Log`)** scale and **Auto** scale toggles.
+- **Price Scales & Loader:** Per-symbol persistent **Logarithmic (`Log`)** scale and **Auto** scale toggles, plus a soft translucent reload indicator during symbol/timeframe transitions.
 - **Timeframes:** `15m`, `1h`, `2h`, `4h`, `1D`, `1W`, `1M`.
   - Intraday axes and crosshair tooltips display **TRT (`UTC+3`)** timestamps.
   - Higher timeframes normalize exchange calendar dates into canonical **Monday (`1W`)** and **1st-of-month (`1M`)** bars.
@@ -29,11 +29,11 @@ All drawings, templates, indicator configurations, watchlists, session state, an
 3. **Trend Line:** `Extend Left` / `Extend Right` support.
 4. **Horizontal Line:** Price axis badge + custom on-line `Label` (e.g., *Weekly Resistance*).
 5. **Vertical Line:** Time axis pill marker.
-6. **Parallel Channel:** Draggable parallel rails, `Extend Left` / `Extend Right`, and `Middle Line`.
+6. **Parallel Channel:** Draggable parallel rails, `Extend Left` / `Extend Right`, `Middle Line`, and 4 handles allowing dual-rail channel height adjustment.
 7. **Fibonacci Retracement:** Standard and extension levels (`0` to `2.618`), individually toggleable with custom colors.
 8. **Rectangle:** Border and translucent fill controls for support/resistance zones and order blocks.
 9. **Measure / Ruler:** Price delta, percentage move, bar count, and elapsed duration badge.
-10. **Text / Note:** Persistent on-chart annotations.
+10. **Text / Note:** Persistent on-chart annotations with inline editor (`Enter`, `Save` button, or click-outside commit).
 11. **Long Position (R:R):** Draggable Entry / Target / Stop-Loss with R:R ratio, `%` move, and `Account Size + Risk %` position sizing (`Qty` & estimated PnL).
 12. **Short Position (R:R):** Short-side R:R, `Qty`, and PnL calculations.
 
@@ -42,7 +42,8 @@ All drawings, templates, indicator configurations, watchlists, session state, an
 - **OHLC Magnet Mode:** Snaps drawing anchors directly to candle Open/High/Low/Close prices.
 - **Floating Favorites Toolbar:** Star any tool to pin it to a draggable floating bar whose position persists in SQLite.
 - **Templates & Default Persistence:** Style changes automatically become the tool's default for new drawings; save/apply/delete named **Templates** from the Settings modal or right-click menu.
-- **Shortcuts:** `Ctrl+Z` (Undo), `Ctrl+Y` / `Ctrl+Shift+Z` (Redo), `Esc` (Cancel / Deselect), `Delete` (Delete selected drawing).
+- **Shortcuts & Cloning:** `Ctrl+Z` (Undo), `Ctrl+Y` / `Ctrl+Shift+Z` (Redo), `Ctrl+C` / `Ctrl+V` (scale-aware cascading clone for all 12 tools preserving exact angle and height in both Linear and Log scales), `Esc` (Cancel / Deselect), `Delete` (Delete selected drawing).
+- **Cross-Timeframe Volume Profiles:** `FRVP` and `AVP` automatically hide when their anchor falls older than the loaded candles of a timeframe (or when `FRVP` spans `< 1 bar`).
 - **Right Sidebar:**
   - **Watchlist:** Grouped symbols (`BIST`, `Crypto`, `US`, `Commodities`), live/periodic `Last` & `Chg %`, symbol search, and drag-and-drop reordering across groups.
   - **Object Tree:** Layer list for active symbol drawings with one-click select, lock, hide, and delete controls.

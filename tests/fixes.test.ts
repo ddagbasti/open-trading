@@ -7,11 +7,20 @@ import { TradingDatabase } from '../electron/db/database';
 import { SCHEMA_VERSION } from '../electron/db/schema';
 import { resampleDailyToHigherTimeframe } from '../electron/services/marketData/resampleCandles';
 import { normalizeYahooCandles } from '../electron/services/marketData/yahooAdapter';
-import type { Candle, DrawingRecord } from '../shared/types';
+import type { Candle, DrawableToolId, DrawingRecord } from '../shared/types';
+import { cloneDrawingRecord } from '../src/engine/drawingActions';
 import {
   interpolateLogicalToX,
   isDrawingVisibleInTimeframe,
+  logicalToTime,
+  timeToLogical,
+  type ChartCoordConverter,
 } from '../src/engine/drawingCoords';
+import {
+  applyHandleDrag,
+  getDrawingHandles,
+  getParallelChannelGeometry,
+} from '../src/engine/drawingHitTest';
 import { getDefaultDrawingStyle } from '../src/engine/drawingTypes';
 import {
   formatChartCrosshairTime,
@@ -302,5 +311,206 @@ describe('TRT (UTC+3) formatting & cross-timeframe drawing visibility/interpolat
     const oct7 = Date.UTC(2026, 9, 7) / 1000;
     const selectedAvp = selectRangeCandles(monthly, oct7);
     expect(selectedAvp.map((c) => c.time)).toEqual([monthly[1].time, monthly[2].time]);
+  });
+});
+
+describe('Parallel Channel height adjustment & Ctrl+C / Ctrl+V cloning', () => {
+  const BASE = 1704067200;
+  const sampleCandles: Candle[] = Array.from({ length: 20 }, (_, i) => ({
+    time: BASE + i * 3600,
+    open: 100,
+    high: 140,
+    low: 80,
+    close: 110,
+    volume: 100,
+  }));
+
+  const mockCoords: ChartCoordConverter = {
+    timeToX: (time) => {
+      const l = timeToLogical(time, sampleCandles, 3600);
+      return l !== null ? 100 + l * 20 : null;
+    },
+    xToTime: (x, snap = false) => {
+      const l = (x - 100) / 20;
+      return logicalToTime(snap ? Math.round(l) : l, sampleCandles, 3600);
+    },
+    priceToY: (price) => 400 - (price - 80) * 4,
+    yToPrice: (y) => 80 + (400 - y) / 4,
+    logicalToX: (l) => 100 + l * 20,
+    xToLogical: (x) => (x - 100) / 20,
+    width: 800,
+    height: 500,
+    barIntervalSec: 3600,
+    candles: sampleCandles,
+  };
+
+  it('exposes 4 handles on Parallel Channel and resizes channel height from either rail', () => {
+    const channel: DrawingRecord = {
+      id: 'pc-1',
+      symbol: 'BTCUSDT',
+      toolType: 'parallel_channel',
+      points: [
+        { time: sampleCandles[2].time, price: 100 },
+        { time: sampleCandles[10].time, price: 100 },
+        { time: sampleCandles[6].time, price: 110 },
+      ],
+      style: getDefaultDrawingStyle('parallel_channel'),
+      locked: false,
+      visible: true,
+      zIndex: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const handles = getDrawingHandles(channel, mockCoords);
+    expect(handles).toHaveLength(4);
+    expect(handles[2].x).toBeCloseTo((handles[0].x + handles[1].x) / 2, 4);
+    expect(handles[2].y).toBeCloseTo(mockCoords.priceToY(110)!, 4);
+    expect(handles[3].x).toBeCloseTo((handles[0].x + handles[1].x) / 2, 4);
+    expect(handles[3].y).toBeCloseTo(mockCoords.priceToY(100)!, 4);
+
+    // Drag Handle 2 (opposite rail) up to price 125 -> base rail stays at 100, rail 2 moves to 125
+    const resizedTop = applyHandleDrag(
+      channel,
+      2,
+      { time: sampleCandles[6].time, price: 125 },
+      mockCoords
+    );
+    expect(resizedTop[0]).toEqual(channel.points[0]);
+    expect(resizedTop[1]).toEqual(channel.points[1]);
+    expect(resizedTop[2].price).toBeCloseTo(125, 4);
+
+    // Drag Handle 3 (base rail) down to price 90 -> base rail shifts to 90, rail 2 stays at 110
+    const resizedBot = applyHandleDrag(
+      channel,
+      3,
+      { time: sampleCandles[6].time, price: 90 },
+      mockCoords
+    );
+    expect(resizedBot[0].price).toBeCloseTo(90, 4);
+    expect(resizedBot[1].price).toBeCloseTo(90, 4);
+    const geomAfter = getParallelChannelGeometry(
+      resizedBot[0],
+      resizedBot[1],
+      resizedBot[2],
+      mockCoords
+    )!;
+    expect(mockCoords.yToPrice(geomAfter.o0.y)!).toBeCloseTo(110, 4);
+    expect(mockCoords.yToPrice(geomAfter.o1.y)!).toBeCloseTo(110, 4);
+  });
+
+  it('cascades clones cleanly across all 12 drawing tool types for Ctrl+C / Ctrl+V', () => {
+    const tools: DrawableToolId[] = [
+      'trend_line',
+      'horizontal_line',
+      'vertical_line',
+      'parallel_channel',
+      'fib_retracement',
+      'frvp',
+      'avp',
+      'rectangle',
+      'long_position',
+      'short_position',
+      'measure',
+      'text',
+    ];
+
+    for (const tool of tools) {
+      const source: DrawingRecord = {
+        id: `src-${tool}`,
+        symbol: 'BTCUSDT',
+        toolType: tool,
+        points:
+          tool === 'parallel_channel' || tool === 'long_position' || tool === 'short_position'
+            ? [
+                { time: BASE, price: 100 },
+                { time: BASE + 7200, price: 120 },
+                { time: BASE + 7200, price: 90 },
+              ]
+            : tool === 'horizontal_line' || tool === 'vertical_line' || tool === 'text' || tool === 'avp'
+              ? [{ time: BASE, price: 100 }]
+              : [
+                  { time: BASE, price: 100 },
+                  { time: BASE + 7200, price: 120 },
+                ],
+        style: getDefaultDrawingStyle(tool),
+        locked: true,
+        visible: false,
+        zIndex: 1,
+        createdAt: 100,
+        updatedAt: 100,
+      };
+
+      const paste1 = cloneDrawingRecord(source, [source], 3600, 2.5);
+      const paste2 = cloneDrawingRecord(paste1, [source, paste1], 3600, 2.5);
+
+      expect(paste1.id).not.toBe(source.id);
+      expect(paste2.id).not.toBe(paste1.id);
+      expect(paste1.locked).toBe(false);
+      expect(paste1.visible).toBe(true);
+      expect(paste1.zIndex).toBe(2);
+      expect(paste2.zIndex).toBe(3);
+      expect(paste2.points).not.toEqual(paste1.points);
+    }
+  });
+
+  it('preserves exact slope and channel height in Log scale across uneven 1M months when cloning', () => {
+    // 24 monthly candles starting 2024-01-01 (varying 28/29/30/31-day intervals)
+    const monthlyCandles: Candle[] = Array.from({ length: 24 }, (_, i) => ({
+      time: Date.UTC(2024, i, 1) / 1000,
+      open: 1 + i * 0.2,
+      high: 1.5 + i * 0.25,
+      low: 0.6 + i * 0.15,
+      close: 1.1 + i * 0.2,
+      volume: 1000,
+    }));
+    const barInterval = 2592000;
+
+    const channel: DrawingRecord = {
+      id: 'pc-log',
+      symbol: 'TOASO.IS/USDTRY',
+      toolType: 'parallel_channel',
+      points: [
+        { time: monthlyCandles[1].time, price: 0.65 }, // Feb 2024
+        { time: monthlyCandles[18].time, price: 5.5 }, // Jul 2025
+        { time: monthlyCandles[10].time, price: 2.35 }, // Nov 2024
+      ],
+      style: getDefaultDrawingStyle('parallel_channel'),
+      locked: false,
+      visible: true,
+      zIndex: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const cloned = cloneDrawingRecord(channel, [channel], barInterval, 0.5, {
+      logScale: true,
+      logPriceFactor: 1.12,
+      candles: monthlyCandles,
+    });
+
+    const l0 = timeToLogical(channel.points[0].time, monthlyCandles, barInterval)!;
+    const l1 = timeToLogical(channel.points[1].time, monthlyCandles, barInterval)!;
+    const l2 = timeToLogical(channel.points[2].time, monthlyCandles, barInterval)!;
+
+    const cl0 = timeToLogical(cloned.points[0].time, monthlyCandles, barInterval)!;
+    const cl1 = timeToLogical(cloned.points[1].time, monthlyCandles, barInterval)!;
+    const cl2 = timeToLogical(cloned.points[2].time, monthlyCandles, barInterval)!;
+
+    // Logical bar span must be identical across uneven months
+    expect(cl1 - cl0).toBeCloseTo(l1 - l0, 6);
+    expect(cl2 - cl0).toBeCloseTo(l2 - l0, 6);
+
+    // Log-space slope must be identical
+    const origSlope = (Math.log(channel.points[1].price) - Math.log(channel.points[0].price)) / (l1 - l0);
+    const cloneSlope = (Math.log(cloned.points[1].price) - Math.log(cloned.points[0].price)) / (cl1 - cl0);
+    expect(cloneSlope).toBeCloseTo(origSlope, 6);
+
+    // Log-space vertical channel height at p2 must be identical
+    const origBaseAt2 = Math.log(channel.points[0].price) + origSlope * (l2 - l0);
+    const origHeight = Math.log(channel.points[2].price) - origBaseAt2;
+    const cloneBaseAt2 = Math.log(cloned.points[0].price) + cloneSlope * (cl2 - cl0);
+    const cloneHeight = Math.log(cloned.points[2].price) - cloneBaseAt2;
+    expect(cloneHeight).toBeCloseTo(origHeight, 6);
   });
 });

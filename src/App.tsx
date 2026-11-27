@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   formatSymbolDisplayName,
   isTryDenominatedSymbol,
@@ -35,6 +35,7 @@ import { SaveTemplateModal } from './components/SaveTemplateModal';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
 import { TopBar } from './components/TopBar';
 import { applyTemplateStyle, cloneDrawingRecord } from './engine/drawingActions';
+import { inferBarIntervalSeconds } from './engine/drawingCoords';
 import {
   createDrawingHistory,
   pushDrawingHistory,
@@ -58,6 +59,40 @@ const FALLBACK_WATCHLIST: WatchlistData = {
     },
   ],
 };
+
+function computeDefaultCloneLogFactor(candleList: Candle[]): number {
+  const recent = candleList.slice(-140);
+  if (recent.length > 0) {
+    let minLow = Infinity;
+    let maxHigh = -Infinity;
+    for (const c of recent) {
+      if (c.low > 0 && c.low < minLow) minLow = c.low;
+      if (c.high > 0 && c.high > maxHigh) maxHigh = c.high;
+    }
+    if (Number.isFinite(minLow) && Number.isFinite(maxHigh) && minLow > 0 && maxHigh > minLow) {
+      const ratio = Math.log(maxHigh / minLow);
+      return Math.exp(Math.min(Math.max(ratio * 0.04, 0.015), 0.18));
+    }
+  }
+  return 1.06;
+}
+
+function computeDefaultClonePriceOffset(source: DrawingRecord, candleList: Candle[]): number {
+  const recent = candleList.slice(-140);
+  if (recent.length > 0) {
+    let minLow = Infinity;
+    let maxHigh = -Infinity;
+    for (const c of recent) {
+      if (c.low < minLow) minLow = c.low;
+      if (c.high > maxHigh) maxHigh = c.high;
+    }
+    const span = maxHigh - minLow;
+    if (Number.isFinite(span) && span > 0) {
+      return span * 0.04;
+    }
+  }
+  return Math.max(Math.abs(source.points[0]?.price ?? 1) * 0.015, 0.01);
+}
 
 function mergeLiveCandle(prev: Candle[], incoming: Candle): Candle[] {
   if (prev.length === 0) return [incoming];
@@ -128,6 +163,7 @@ export function App() {
   >({});
   const [drawingsReloadToken, setDrawingsReloadToken] = useState<number>(0);
   const [stateHydrated, setStateHydrated] = useState<boolean>(() => !window.tradingAPI);
+  const clipboardDrawingRef = useRef<DrawingRecord | null>(null);
 
   const drawings = drawingHistory.present;
 
@@ -639,12 +675,21 @@ export function App() {
   );
 
   const handleCloneDrawing = useCallback(
-    (source: DrawingRecord, barIntervalSec: number, priceOffset: number) => {
-      const cloned = cloneDrawingRecord(source, drawings, barIntervalSec, priceOffset);
+    (
+      source: DrawingRecord,
+      barIntervalSec: number,
+      priceOffset: number,
+      logPriceFactor?: number
+    ) => {
+      const cloned = cloneDrawingRecord(source, drawings, barIntervalSec, priceOffset, {
+        logScale,
+        logPriceFactor: logPriceFactor ?? computeDefaultCloneLogFactor(candles),
+        candles,
+      });
       handleCreateDrawing(cloned);
       setSelectedDrawingId(cloned.id);
     },
-    [drawings, handleCreateDrawing]
+    [candles, drawings, handleCreateDrawing, logScale]
   );
 
   // Global keyboard shortcuts: Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z, Esc, Delete
@@ -695,12 +740,49 @@ export function App() {
       if (isEditingInput) return;
 
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      const lowerKey = e.key.toLowerCase();
+      if (mod && !e.shiftKey && !e.altKey && lowerKey === 'c') {
+        const selectedText = window.getSelection?.()?.toString();
+        if (selectedText) {
+          return;
+        }
+        if (selectedDrawingId) {
+          const selected = drawings.find((d) => d.id === selectedDrawingId);
+          if (selected) {
+            e.preventDefault();
+            clipboardDrawingRef.current = {
+              ...selected,
+              points: selected.points.map((p) => ({ ...p })),
+              style: JSON.parse(JSON.stringify(selected.style)) as Record<string, unknown>,
+            };
+          }
+        }
+        return;
+      }
+      if (mod && !e.shiftKey && !e.altKey && lowerKey === 'v') {
+        const copied = clipboardDrawingRef.current;
+        if (!copied || copied.symbol !== symbol) {
+          return;
+        }
+        e.preventDefault();
+        const barIntervalSec = inferBarIntervalSeconds(candles, timeframe);
+        const priceOffset = computeDefaultClonePriceOffset(copied, candles);
+        const cloned = cloneDrawingRecord(copied, drawings, barIntervalSec, priceOffset, {
+          logScale,
+          logPriceFactor: computeDefaultCloneLogFactor(candles),
+          candles,
+        });
+        handleCreateDrawing(cloned);
+        setSelectedDrawingId(cloned.id);
+        clipboardDrawingRef.current = cloned;
+        return;
+      }
+      if (mod && !e.shiftKey && lowerKey === 'z') {
         e.preventDefault();
         handleUndo();
         return;
       }
-      if (mod && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+      if (mod && (lowerKey === 'y' || (e.shiftKey && lowerKey === 'z'))) {
         e.preventDefault();
         handleRedo();
         return;
@@ -716,14 +798,20 @@ export function App() {
   }, [
     activeTool,
     backupOpen,
+    candles,
+    drawings,
+    handleCreateDrawing,
     handleDeleteDrawing,
     handleRedo,
     handleUndo,
     indicatorsOpen,
+    logScale,
     saveTemplateDrawingId,
     searchOpen,
     selectedDrawingId,
     settingsDrawingId,
+    symbol,
+    timeframe,
   ]);
 
   const settingsDrawing = drawings.find((d) => d.id === settingsDrawingId) ?? null;

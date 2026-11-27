@@ -1,6 +1,6 @@
 # TradingDD — Gereksinim ve Mimari Analizi
 
-> **Durum:** Analiz Tamamlandı — Geliştirmeye Hazır *(Kullanıcıdan `"başla"` komutu bekleniyor)*
+> **Durum:** Tamamlandı (Faz 1–8 + Son İyileştirmeler)
 
 ---
 
@@ -30,7 +30,7 @@ TradingView görünümüne ve temel araçlarına yakın bir kullanıcı deneyimi
 - **Kripto Paralar:** Binance public REST + WebSocket (canlı fiyat akışı ve geniş geçmiş veri).
 - **ABD Hisseleri, BIST (`*.IS`), Altın/Emtia (`GC=F`, `XAUUSD=X`):** Yahoo Finance (ücretsiz, periyodik yenileme; BIST/ABD'de ~15 dakika gecikme ve alt zaman dilimlerinde geçmiş sınırı bulunur).
 - **Desteklenen Zaman Dilimleri:** `15m`, `1h`, `2h`, `4h`, `1D`, `1W`, `1M`
-  - *Teknik Not:* Binance tüm zaman dilimlerini doğrudan sağlar. Yahoo Finance doğrudan `2h` ve `4h` dönmediği için bu zaman dilimleri `1h` mumlarından istemci/lokal tarafta birleştirilerek (resample) üretilecektir.
+  - *Teknik Not:* Binance tüm zaman dilimlerini doğrudan sağlar. Yahoo Finance doğrudan `2h` ve `4h` dönmediği için bu zaman dilimleri `1h` mumlarından istemci/lokal tarafta birleştirilerek (resample) üretilir. Yahoo `1W`/`1M` mumları gerçek hafta/ay başlangıcına (Pazartesi / Ayın 1'i) normalize edilir ve canlı tail tekilleştirilir; gün içi grafiklerde eksen ve crosshair saatleri **TRT (`UTC+3`)** olarak gösterilir.
 - **Offline Veri Önbelleği (Cache):** Açılan sembollerin mum verileri (OHLCV) SQLite veritabanında önbelleğe alınacak. İnternet bağlantısı olmadığında bile daha önce açılmış grafikler ve çizimler görüntülenip düzenlenebilecek; bağlantı geldiğinde veriler otomatik güncellenecek.
 - **Dolar Bazlı (USD) Grafik Dönüşümü (`<SYMBOL>/USDTRY`):** TRY bazlı (BIST `*.IS`) enstrümanlarda kullanıcı `USD` görünümüne geçerek dolar bazlı grafiği inceleyebilecek *(örn. `THYAO.IS/USDTRY`, `XU100.IS/USDTRY`)*. Hesaplama, baz enstrümanın mumları ile Yahoo Finance `TRY=X` (USD/TRY) kur mumlarının zaman damgasına göre eşleştirilip bölünmesiyle yapılacak; Watchlist `Last / Chg %` değerleri de aynı şekilde USD bazlı hesaplanacak ve sentetik mumlar `candles_cache` tablosunda kendi anahtarıyla önbelleklenecek.
 
@@ -43,11 +43,11 @@ TradingView görünümüne ve temel araçlarına yakın bir kullanıcı deneyimi
 3. **Trend Çizgisi (Trend Line):** Sola/sağa sonsuz uzatma (`Extend Left / Extend Right`) destekli.
 4. **Yatay Çizgi (Horizontal Line):** Fiyat ekseni etiketine ek olarak çizgi üzerinde kısa başlık/etiket (`Label`, örn. *"Weekly Resistance"*) desteği.
 5. **Dikey Çizgi (Vertical Line)**
-6. **Paralel Kanal (Parallel Channel):** Sola/sağa sonsuz uzatma (`Extend Left / Extend Right`) ve kanal **orta çizgisi (`Middle Line`)** desteği.
+6. **Paralel Kanal (Parallel Channel):** Sola/sağa sonsuz uzatma (`Extend Left / Extend Right`), kanal **orta çizgisi (`Middle Line`)** ve her iki kenarın orta tutamacıyla çift yönlü yükseklik ayarı (4 tutamaç) destekli.
 7. **Fibonacci Düzeltmesi (Fibonacci Retracement):** Standart TradingView seviyeleri (`0`, `0.236`, `0.382`, `0.5`, `0.618`, `0.786`, `1` ve uzantılar `1.272`, `1.618` vb.) kullanıcı tarafından tek tek açılıp kapatılabilecek ve değer/renk olarak özelleştirilebilecek.
 8. **Kutu / Dikdörtgen (Rectangle):** Order block, destek/direnç bölgesi ve fiyat aralığı çizimleri için.
 9. **Cetvel (Measure / Ruler):** Fiyat farkı, yüzdesel (%) değişim ve bar/süre ölçümü.
-10. **Metin / Not (Text):** Grafik üzerine kalıcı açıklama ve teknik not ekleme.
+10. **Metin / Not (Text):** Grafik üzerinde kalıcı açıklama ve teknik not ekleme (`Enter`, `Save` butonu veya grafikte dışarı tıklamayla anında kayıt).
 11. **Long Pozisyon (Long Position - R:R):** Alış yönlü Entry, Stop-Loss ve Target ile % değişim, Risk/Ödül oranı ve **Account Size / Risk %** girişiyle pozisyon boyutu (Qty) + tahmini kâr/zarar hesabı.
 12. **Short Pozisyon (Short Position - R:R):** Satış yönlü Entry, Stop-Loss ve Target ile % değişim, Risk/Ödül oranı ve **Account Size / Risk %** girişiyle pozisyon boyutu (Qty) + tahmini kâr/zarar hesabı.
 
@@ -60,8 +60,8 @@ TradingView görünümüne ve temel araçlarına yakın bir kullanıcı deneyimi
 - **Varsayılan Ayar Kalıcılığı:** Bir çizimin stili/rengi/kalınlığı, Fibonacci seviyeleri veya FRVP/AVP ayarları değiştirildiğinde son ayar otomatik olarak SQLite'a kaydedilecek ve yeni çizimler bu ayarla açılacak.
 - **Çizim Şablonları (Templates):** Kullanıcı çizim ayarlarını isimlendirerek şablon olarak kaydedebilecek, uygulayabilecek ve yönetebilecek (SQLite'ta saklanır).
 - **Çift Tık & Sağ Tık Menüsü:** Çizime çift tıklayınca ayarlar modalı açılacak; sağ tıklayınca hızlı menü *(Settings, Apply/Save Template, Clone, Lock, Hide, Delete)* görüntülenecek.
-- **Klavye Kısayolları (Sade):** Karmaşık TradingView kısayolları veya grafikte harf yazınca sembol arama eklenmeyecek; odak **`Ctrl+Z`** (Geri Al) — yanında temel `Ctrl+Y` (İleri Al), `Esc` (aktif çizimden çık) ve `Delete` (seçili çizimi sil).
-- **Zaman Dilimi Senkronizasyonu:** Sembol bazlı çizimlerin tüm zaman dilimlerinde senkron görünmesi ve SQLite'tan otomatik yüklenmesi.
+- **Klavye Kısayolları & Klonlama:** **`Ctrl+Z`** (Geri Al), **`Ctrl+Y`** / **`Ctrl+Shift+Z`** (İleri Al), **`Ctrl+C` / `Ctrl+V`** (tüm 12 araç için Log-ölçek ve bar-uzayı duyarlı, açı ve yüksekliği koruyan kademeli klonlama), `Esc` (aktif çizimden çık) ve `Delete` (seçili çizimi sil).
+- **Zaman Dilimi Senkronizasyonu:** Sembol bazlı çizimlerin tüm zaman dilimlerinde senkron görünmesi ve SQLite'tan otomatik yüklenmesi; hacim profillerinde (`FRVP`/`AVP`) başlangıç noktası açılan timeframe verisinden eskiyse (veya `FRVP` genişliği 1 bardan küçükse) otomatik gizlenmesi.
 - **TRY / USD Çizim İzolasyonu:** Aynı enstrümanın TRY grafiği (`THYAO.IS`) ile USD grafiği (`THYAO.IS/USDTRY`) veritabanında tamamen ayrı sembol anahtarlarıyla saklanacak; bu iki grafikteki çizimler birbirine kesinlikle karışmayacak.
 
 ---
@@ -79,7 +79,7 @@ TradingView görünümüne ve temel araçlarına yakın bir kullanıcı deneyimi
 - **Arayüz Dili:** **İngilizce (English)** — TradingView terminolojisiyle birebir uyumlu (*Fixed Range Volume Profile, Anchored Volume Profile, Object Tree, Watchlist, Indicators, Templates, Log, Auto* vb.).
 - **Tek Grafik Ekranı:** İlk sürümde çoklu ekran / split view bulunmayacak.
 - **Grafik Tipleri:** **Candles (Mum)** *(varsayılan)* ve **Line (Çizgi)** grafiği geçişi.
-- **Fiyat Ölçeği:** Sağ alt köşede **Logaritmik (Log)** ve **Otomatik (Auto)** ölçek geçişi *(zorunlu gereksinim)*.
+- **Fiyat Ölçeği & Yükleme Göstergesi:** Sağ alt köşede **Logaritmik (Log)** ve **Otomatik (Auto)** ölçek geçişi *(Log ölçek tercihi sembol bazlı SQLite'ta kalıcı saklanır)*; sembol/timeframe değişimlerinde grafik üzerinde yumuşak (soft) yükleme göstergesi.
 - **Tema:** Standart TradingView **Koyu (Dark)** *(varsayılan)* ve **Açık (Light)** tema renk paleti geçişi.
 - **Üst Çubuk:** Sembol arama, zaman dilimi seçici, grafik tipi seçici (`Candles` / `Line`), TRY bazlı (BIST) enstrüman açıkken hızlı **`TRY` / `USD`** para birimi geçiş düğmesi, indikatör yönetimi, tema/yedekleme/ayarlar.
 - **Sol Çubuk:** Çizim araçları, magnet modu, çizim kilitleme, tümünü gizle/sil. Çizim araçları için genel amaçlı ikon kütüphanesi yerine **TradingView tarzı özel SVG ikonlar** (`Custom SVG Drawing Icons`) kullanılacak; her ikon kendi aracının geometrisini birebir yansıtacak (iki noktalı diyagonal Trend Line, ortası noktalı H-Line/V-Line, paralel çizgili Parallel Channel, katmanlı Fibonacci, hacim histogramlı + POC çizgili FRVP, çapa+histogramlı AVP, yeşil/kırmızı kutulu Long/Short Position, köşe noktalı Rectangle, cetvel, `T` metin vb.).

@@ -86,7 +86,12 @@ interface ChartAreaProps {
   onCreateDrawing: (drawing: DrawingRecord) => void;
   onUpdateDrawing: (drawing: DrawingRecord, persistDefault?: boolean) => void;
   onDeleteDrawing: (id: string) => void;
-  onCloneDrawing: (drawing: DrawingRecord, barIntervalSec: number, priceOffset: number) => void;
+  onCloneDrawing: (
+    drawing: DrawingRecord,
+    barIntervalSec: number,
+    priceOffset: number,
+    logPriceFactor?: number
+  ) => void;
   onOpenDrawingSettings: (drawing: DrawingRecord) => void;
   onApplyTemplate: (drawingId: string, template: DrawingTemplateRecord) => void;
   onRequestSaveTemplate: (drawing: DrawingRecord) => void;
@@ -234,6 +239,10 @@ export function ChartArea({
   const fittedContextRef = useRef<string>('');
   const [hovered, setHovered] = useState<HoveredSnapshot | null>(null);
   const [inlineText, setInlineText] = useState<InlineTextEditorState | null>(null);
+  const inlineTextRef = useRef<InlineTextEditorState | null>(null);
+  inlineTextRef.current = inlineText;
+  const inlineTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const commitInlineTextRef = useRef<(cancel?: boolean) => void>(() => {});
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -918,6 +927,12 @@ export function ChartArea({
 
     const handlePointerDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
+      if (inlineTextRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        commitInlineTextRef.current(false);
+        return;
+      }
       setContextMenu(null);
       const rect = container.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -1309,6 +1324,7 @@ export function ChartArea({
   const handleCloneFromContextMenu = (drawing: DrawingRecord) => {
     const barSec = inferBarIntervalSeconds(candles, timeframe);
     let priceOffset = 0;
+    let logPriceFactor: number | undefined;
     const chart = chartRef.current;
     const series = mainSeriesRef.current;
     const container = hostRef.current;
@@ -1318,26 +1334,49 @@ export function ChartArea({
       const topPrice = series.coordinateToPrice(0);
       const botPrice = series.coordinateToPrice(height);
       if (topPrice !== null && botPrice !== null) {
-        priceOffset = Math.abs(Number(topPrice) - Number(botPrice)) * 0.03;
+        const topNum = Number(topPrice);
+        const botNum = Number(botPrice);
+        priceOffset = Math.abs(topNum - botNum) * 0.03;
+        if (logScale && topNum > 0 && botNum > 0) {
+          const ratio = Math.abs(Math.log(topNum / botNum));
+          logPriceFactor = Math.exp(Math.min(Math.max(ratio * 0.03, 0.015), 0.18));
+        }
       }
     }
     if (priceOffset <= 0) {
       priceOffset = Math.max(Math.abs(drawing.points[0]?.price ?? 1) * 0.015, 0.01);
     }
-    onCloneDrawing(drawing, barSec, priceOffset);
+    onCloneDrawing(drawing, barSec, priceOffset, logPriceFactor);
   };
 
-  const commitInlineText = (cancel = false) => {
+  useEffect(() => {
     if (!inlineText) return;
-    const trimmed = inlineText.value.trim();
+    const raf = requestAnimationFrame(() => {
+      const el = inlineTextareaRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [Boolean(inlineText), inlineText?.x, inlineText?.y, inlineText?.existingId]);
+
+  const commitInlineText = (cancel = false) => {
+    const current = inlineTextRef.current;
+    if (!current) return;
+    inlineTextRef.current = null;
+    setInlineText(null);
+
+    const trimmed = current.value.trim();
     if (!cancel && trimmed.length > 0) {
-      if (inlineText.existingId) {
-        const existing = drawings.find((d) => d.id === inlineText.existingId);
+      if (current.existingId) {
+        const existing = drawings.find((d) => d.id === current.existingId);
         if (existing) {
           onUpdateDrawing(
             {
               ...existing,
-              style: { ...existing.style, text: inlineText.value },
+              style: { ...existing.style, text: current.value },
               updatedAt: Date.now(),
             },
             false
@@ -1351,8 +1390,8 @@ export function ChartArea({
           id: makeDrawingId(),
           symbol,
           toolType: 'text',
-          points: [inlineText.point],
-          style: { ...baseStyle, text: inlineText.value },
+          points: [current.point],
+          style: { ...baseStyle, text: current.value },
           locked: false,
           visible: true,
           zIndex: nextZ,
@@ -1363,12 +1402,11 @@ export function ChartArea({
         onSelectDrawing(record.id);
       }
     }
-    const wasNew = !inlineText.existingId;
-    setInlineText(null);
-    if (wasNew) {
+    if (!current.existingId) {
       onToolComplete();
     }
   };
+  commitInlineTextRef.current = commitInlineText;
 
   const handleQuickUpdateStyle = (
     id: string,
@@ -1504,29 +1542,56 @@ export function ChartArea({
           />
         )}
         {inlineText && (
-          <textarea
-            autoFocus
-            className="inline-text-editor"
+          <div
+            className="inline-text-editor-wrap"
             style={{ left: inlineText.x, top: inlineText.y }}
-            placeholder="Enter note... (Enter to save, Esc to cancel)"
-            value={inlineText.value}
-            onChange={(e) =>
-              setInlineText((prev) => (prev ? { ...prev, value: e.target.value } : null))
-            }
             onPointerDown={(e) => e.stopPropagation()}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                e.stopPropagation();
-                commitInlineText(true);
-              } else if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                e.stopPropagation();
-                commitInlineText(false);
+          >
+            <textarea
+              ref={inlineTextareaRef}
+              autoFocus
+              className="inline-text-editor"
+              placeholder="Enter note... (Enter to save, Esc to cancel)"
+              value={inlineText.value}
+              onChange={(e) =>
+                setInlineText((prev) => (prev ? { ...prev, value: e.target.value } : null))
               }
-            }}
-            onBlur={() => commitInlineText(false)}
-          />
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.nativeEvent.stopImmediatePropagation();
+                  commitInlineText(true);
+                } else if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.nativeEvent.stopImmediatePropagation();
+                  commitInlineText(false);
+                }
+              }}
+              onBlur={() => commitInlineText(false)}
+            />
+            <div className="inline-text-editor-actions">
+              <button
+                type="button"
+                className="inline-text-btn is-cancel"
+                onMouseDown={(e) => e.preventDefault()}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => commitInlineText(true)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="inline-text-btn is-save"
+                onMouseDown={(e) => e.preventDefault()}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => commitInlineText(false)}
+              >
+                Save
+              </button>
+            </div>
+          </div>
         )}
         {loadingCandles ? (
           <div className="chart-loading-overlay is-loading" role="status" aria-live="polite">

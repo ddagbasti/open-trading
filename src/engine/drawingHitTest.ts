@@ -1,5 +1,10 @@
 import type { DrawingPoint, DrawingRecord } from '../../shared/types';
-import { isDrawingVisibleInTimeframe, type ChartCoordConverter } from './drawingCoords';
+import {
+  isDrawingVisibleInTimeframe,
+  logicalToTime,
+  timeToLogical,
+  type ChartCoordConverter,
+} from './drawingCoords';
 import { computeFibLevels, type FibLevelConfig } from './drawingTypes';
 import { calculateVolumeProfile, selectRangeCandles } from './volumeProfile';
 
@@ -314,14 +319,21 @@ export function getDrawingHandles(
     }
     case 'parallel_channel': {
       if (pts.length < 3) return [];
-      const s0 = pointToScreen(pts[0], coords);
-      const s1 = pointToScreen(pts[1], coords);
-      const s2 = pointToScreen(pts[2], coords);
-      if (!s0 || !s1 || !s2) return [];
+      const geom = getParallelChannelGeometry(pts[0], pts[1], pts[2], coords);
+      if (!geom) return [];
       return [
-        { index: 0, x: s0.x, y: s0.y },
-        { index: 1, x: s1.x, y: s1.y },
-        { index: 2, x: s2.x, y: s2.y },
+        { index: 0, x: geom.s0.x, y: geom.s0.y },
+        { index: 1, x: geom.s1.x, y: geom.s1.y },
+        {
+          index: 2,
+          x: (geom.o0.x + geom.o1.x) / 2,
+          y: (geom.o0.y + geom.o1.y) / 2,
+        },
+        {
+          index: 3,
+          x: (geom.s0.x + geom.s1.x) / 2,
+          y: (geom.s0.y + geom.s1.y) / 2,
+        },
       ];
     }
     case 'rectangle': {
@@ -812,6 +824,51 @@ export function applyHandleDrag(
     }
   }
 
+  if (drawing.toolType === 'parallel_channel' && pts.length >= 3) {
+    if (handleIndex === 2 || handleIndex === 3) {
+      const geom = getParallelChannelGeometry(pts[0], pts[1], pts[2], coords);
+      const tx = coords.timeToX(targetPoint.time);
+      const ty = coords.priceToY(targetPoint.price);
+      if (!geom || tx === null || ty === null) {
+        return pts;
+      }
+
+      const yBaseAtX =
+        Math.abs(geom.s1.x - geom.s0.x) > 1e-6
+          ? geom.s0.y + ((geom.s1.y - geom.s0.y) * (tx - geom.s0.x)) / (geom.s1.x - geom.s0.x)
+          : geom.s0.y;
+
+      if (handleIndex === 2) {
+        const dyNew = ty - yBaseAtX;
+        const midX = (geom.s0.x + geom.s1.x) / 2;
+        const midBaseY = (geom.s0.y + geom.s1.y) / 2;
+        const midTime = coords.xToTime(midX, false) ?? Math.round((pts[0].time + pts[1].time) / 2);
+        const newP2Price = coords.yToPrice(midBaseY + dyNew);
+        if (newP2Price === null || !Number.isFinite(newP2Price)) {
+          return pts;
+        }
+        return [pts[0], pts[1], { time: midTime, price: newP2Price }];
+      }
+
+      const deltaY = ty - yBaseAtX;
+      const newP0Price = coords.yToPrice(geom.s0.y + deltaY);
+      const newP1Price = coords.yToPrice(geom.s1.y + deltaY);
+      if (
+        newP0Price === null ||
+        newP1Price === null ||
+        !Number.isFinite(newP0Price) ||
+        !Number.isFinite(newP1Price)
+      ) {
+        return pts;
+      }
+      return [
+        { time: pts[0].time, price: newP0Price },
+        { time: pts[1].time, price: newP1Price },
+        pts[2],
+      ];
+    }
+  }
+
   if (handleIndex >= 0 && handleIndex < pts.length) {
     pts[handleIndex] = targetPoint;
   }
@@ -827,13 +884,29 @@ export function applyBodyDrag(
   const dx = currentScreen.x - startScreen.x;
   const dy = currentScreen.y - startScreen.y;
 
+  const startLogical = coords.xToLogical(startScreen.x);
+  const curLogical = coords.xToLogical(currentScreen.x);
+  const dLogical =
+    startLogical !== null && curLogical !== null ? Math.round(curLogical - startLogical) : null;
+
   return originalPoints.map((pt) => {
     const ox = coords.timeToX(pt.time);
     const oy = coords.priceToY(pt.price);
     if (ox === null || oy === null) {
       return { ...pt };
     }
-    const nextTime = coords.xToTime(ox + dx, true);
+
+    let nextTime: number | null = null;
+    if (dLogical !== null) {
+      const origLogical = timeToLogical(pt.time, coords.candles, coords.barIntervalSec);
+      if (origLogical !== null) {
+        nextTime = logicalToTime(origLogical + dLogical, coords.candles, coords.barIntervalSec);
+      }
+    }
+    if (nextTime === null) {
+      nextTime = coords.xToTime(ox + dx, true);
+    }
+
     const nextPrice = coords.yToPrice(oy + dy);
     return {
       time: nextTime ?? pt.time,
