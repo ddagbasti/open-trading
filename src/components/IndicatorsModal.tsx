@@ -11,6 +11,20 @@ interface IndicatorsModalProps {
 
 const EMA_PALETTE = ['#2962ff', '#ff9800', '#e91e63', '#9c27b0', '#00bcd4', '#4caf50'];
 
+const DEFAULT_OBV_INDICATOR: IndicatorSettingRecord = {
+  id: 'obv-default',
+  indicatorType: 'obv',
+  config: {
+    color: '#26a69a',
+    lineWidth: 2,
+    showMa: false,
+    maPeriod: 20,
+    maType: 'SMA',
+    maColor: '#f5c542',
+  },
+  visible: false,
+};
+
 export function IndicatorsModal({
   open,
   indicators,
@@ -26,6 +40,7 @@ export function IndicatorsModal({
     .filter((i) => i.indicatorType === 'ema')
     .sort((a, b) => Number(a.config.period ?? 0) - Number(b.config.period ?? 0));
   const rsi = indicators.find((i) => i.indicatorType === 'rsi');
+  const obv = indicators.find((i) => i.indicatorType === 'obv') ?? DEFAULT_OBV_INDICATOR;
   const volume = indicators.find((i) => i.indicatorType === 'volume');
 
   const handleAddEma = () => {
@@ -266,6 +281,108 @@ export function IndicatorsModal({
               </div>
             </div>
           )}
+
+          {/* OBV Section */}
+          <div className="indicator-section">
+            <div className="indicator-section-header">
+              <span>On-Balance Volume (OBV)</span>
+              <button
+                className="tv-btn"
+                onClick={() => void onUpsert({ ...obv, visible: !obv.visible })}
+              >
+                {obv.visible ? <Eye size={14} /> : <EyeOff size={14} />}
+                <span>{obv.visible ? 'Visible' : 'Hidden'}</span>
+              </button>
+            </div>
+            <div className="rsi-grid">
+              <label className="ind-field">
+                <span>OBV Color</span>
+                <input
+                  type="color"
+                  className="ind-color-input"
+                  value={String(obv.config.color ?? '#26a69a')}
+                  onChange={(e) =>
+                    void onUpsert({
+                      ...obv,
+                      config: { ...obv.config, color: e.target.value },
+                    })
+                  }
+                />
+              </label>
+              <label className="ind-field">
+                <span>Line Width</span>
+                <select
+                  className="ind-select"
+                  value={Math.round(Number(obv.config.lineWidth ?? 2))}
+                  onChange={(e) =>
+                    void onUpsert({
+                      ...obv,
+                      config: { ...obv.config, lineWidth: Number(e.target.value) },
+                    })
+                  }
+                >
+                  <option value={1}>1px</option>
+                  <option value={2}>2px</option>
+                  <option value={3}>3px</option>
+                </select>
+              </label>
+              <label className="ind-field" style={{ gridColumn: '1 / -1' }}>
+                <span>OBV-based MA</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={obv.config.showMa === true}
+                    onChange={(e) =>
+                      void onUpsert({
+                        ...obv,
+                        config: { ...obv.config, showMa: e.target.checked },
+                      })
+                    }
+                  />
+                  <select
+                    className="ind-select"
+                    value={String(obv.config.maType ?? 'SMA')}
+                    onChange={(e) =>
+                      void onUpsert({
+                        ...obv,
+                        config: { ...obv.config, maType: e.target.value },
+                      })
+                    }
+                  >
+                    <option value="SMA">SMA</option>
+                    <option value="EMA">EMA</option>
+                  </select>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    className="ind-number-input"
+                    value={Number(obv.config.maPeriod ?? 20)}
+                    onChange={(e) =>
+                      void onUpsert({
+                        ...obv,
+                        config: {
+                          ...obv.config,
+                          maPeriod: Math.max(1, Math.min(200, Number(e.target.value) || 20)),
+                        },
+                      })
+                    }
+                  />
+                  <input
+                    type="color"
+                    className="ind-color-input"
+                    value={String(obv.config.maColor ?? '#f5c542')}
+                    onChange={(e) =>
+                      void onUpsert({
+                        ...obv,
+                        config: { ...obv.config, maColor: e.target.value },
+                      })
+                    }
+                  />
+                </div>
+              </label>
+            </div>
+          </div>
 
           {/* Volume Section */}
           {volume && (

@@ -125,7 +125,7 @@ export interface WatchlistData {
   items: WatchlistItem[];
 }
 
-export type IndicatorType = 'ema' | 'rsi' | 'volume';
+export type IndicatorType = 'ema' | 'rsi' | 'obv' | 'volume';
 
 export interface IndicatorSettingRecord {
   id: string;

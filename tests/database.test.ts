@@ -42,6 +42,7 @@ describe('TradingDatabase (Phase 2)', () => {
       .sort((a, b) => Number(a) - Number(b));
     expect(emaPeriods).toEqual([20, 50, 80, 200]);
     expect(indicators.some((i) => i.indicatorType === 'rsi')).toBe(true);
+    expect(indicators.some((i) => i.indicatorType === 'obv')).toBe(true);
     expect(indicators.some((i) => i.indicatorType === 'volume')).toBe(true);
 
     expect(db.getAppState('activeSymbol')).toBe('XU100.IS');
@@ -201,5 +202,35 @@ describe('TradingDatabase (Phase 2)', () => {
     expect(restored[0].style.label).toBe('Key Level');
 
     db.close();
+  });
+
+  it('auto-seeds missing built-in indicators like obv when reopening an existing database', async () => {
+    const dbPath = createTempDbPath('migrate-obv.db');
+    const db1 = new TradingDatabase(dbPath);
+    await db1.init();
+
+    // Simulate an older database without obv-default while preserving user EMA customization
+    db1.deleteIndicator('obv-default');
+    db1.upsertIndicator({
+      id: 'ema-20',
+      indicatorType: 'ema',
+      config: { period: 21, color: '#112233', lineWidth: 2 },
+      visible: false,
+    });
+    expect(db1.listIndicators().some((i) => i.indicatorType === 'obv')).toBe(false);
+    db1.close();
+
+    const db2 = new TradingDatabase(dbPath);
+    await db2.init();
+    const loaded = db2.listIndicators();
+    const obv = loaded.find((i) => i.indicatorType === 'obv');
+    expect(obv).toBeDefined();
+    expect(obv?.id).toBe('obv-default');
+    expect(obv?.visible).toBe(false);
+
+    const customEma = loaded.find((i) => i.id === 'ema-20');
+    expect(customEma?.config.period).toBe(21);
+    expect(customEma?.visible).toBe(false);
+    db2.close();
   });
 });

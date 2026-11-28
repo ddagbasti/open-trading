@@ -142,6 +142,22 @@ export class TradingDatabase {
       this.dirty = true;
     }
 
+    for (const seed of SEED_INDICATORS) {
+      if (seed.indicatorType === 'ema') continue;
+      const existingInd = this.queryOne<{ id: string }>(
+        database,
+        'SELECT id FROM indicator_settings WHERE indicator_type = ? LIMIT 1;',
+        [seed.indicatorType]
+      );
+      if (!existingInd) {
+        database.run(
+          'INSERT INTO indicator_settings (id, indicator_type, config_json, visible) VALUES (?, ?, ?, ?);',
+          [seed.id, seed.indicatorType, JSON.stringify(seed.config), seed.visible ? 1 : 0]
+        );
+        this.dirty = true;
+      }
+    }
+
     for (const [key, value] of Object.entries(SEED_APP_STATE)) {
       const existing = this.queryOne<{ key: string }>(
         database,

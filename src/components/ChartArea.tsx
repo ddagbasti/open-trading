@@ -47,7 +47,7 @@ import {
   getRequiredPointCount,
   isSupportedDrawingTool,
 } from '../engine/drawingTypes';
-import { calculateEMA, calculateRSI } from '../engine/indicators';
+import { calculateEMA, calculateOBV, calculateRSI } from '../engine/indicators';
 import { formatChartCrosshairTime, formatChartTickMark } from '../engine/timeFormat';
 import { DrawingContextMenu } from './DrawingContextMenu';
 import { DrawingQuickBar } from './DrawingQuickBar';
@@ -129,6 +129,8 @@ interface HoveredSnapshot {
   emaValues: Record<string, number>;
   rsiValue?: number;
   rsiMaValue?: number;
+  obvValue?: number;
+  obvMaValue?: number;
 }
 
 function getPrecisionFormat(candles: Candle[], usdMode: boolean): {
@@ -158,10 +160,13 @@ function fmtPrice(val: number, usdMode: boolean): string {
 }
 
 function fmtVolume(vol: number): string {
-  if (vol >= 1_000_000_000) return `${(vol / 1_000_000_000).toFixed(2)}B`;
-  if (vol >= 1_000_000) return `${(vol / 1_000_000).toFixed(2)}M`;
-  if (vol >= 1_000) return `${(vol / 1_000).toFixed(1)}K`;
-  return vol.toFixed(0);
+  const sign = vol < 0 ? '-' : '';
+  const abs = Math.abs(vol);
+  if (abs >= 1_000_000_000_000) return `${sign}${(abs / 1_000_000_000_000).toFixed(2)}T`;
+  if (abs >= 1_000_000_000) return `${sign}${(abs / 1_000_000_000).toFixed(2)}B`;
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
+  return `${sign}${abs.toFixed(0)}`;
 }
 
 function getThemeColors(theme: ThemeMode) {
@@ -233,6 +238,8 @@ export function ChartArea({
   const rsiSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const rsiMaSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const rsiPriceLinesRef = useRef<IPriceLine[]>([]);
+  const obvSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const obvMaSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const primitiveRef = useRef<DrawingOverlayPrimitive | null>(null);
 
   const candlesByTimeRef = useRef<Map<number, Candle>>(new Map());
@@ -337,6 +344,10 @@ export function ChartArea({
     () => indicators.find((i) => i.indicatorType === 'rsi'),
     [indicators]
   );
+  const obvSetting = useMemo(
+    () => indicators.find((i) => i.indicatorType === 'obv'),
+    [indicators]
+  );
   const volumeSetting = useMemo(
     () => indicators.find((i) => i.indicatorType === 'volume'),
     [indicators]
@@ -366,6 +377,17 @@ export function ChartArea({
       ma: ma.length > 0 ? ma[ma.length - 1].value : undefined,
     };
   }, [candles, rsiSetting]);
+
+  const latestObvValues = useMemo(() => {
+    if (!obvSetting?.visible) return { obv: undefined, ma: undefined };
+    const maPeriod = Number(obvSetting.config.maPeriod ?? 20);
+    const maType = obvSetting.config.maType === 'EMA' ? 'EMA' : 'SMA';
+    const { obv, ma } = calculateOBV(candles, maPeriod, maType);
+    return {
+      obv: obv.length > 0 ? obv[obv.length - 1].value : undefined,
+      ma: ma.length > 0 ? ma[ma.length - 1].value : undefined,
+    };
+  }, [candles, obvSetting]);
 
   // 1. Initialize chart once
   useEffect(() => {
@@ -448,12 +470,20 @@ export function ChartArea({
       const rsiMaPt = rsiMaSeriesRef.current
         ? (param.seriesData.get(rsiMaSeriesRef.current) as { value?: number } | undefined)
         : undefined;
+      const obvPt = obvSeriesRef.current
+        ? (param.seriesData.get(obvSeriesRef.current) as { value?: number } | undefined)
+        : undefined;
+      const obvMaPt = obvMaSeriesRef.current
+        ? (param.seriesData.get(obvMaSeriesRef.current) as { value?: number } | undefined)
+        : undefined;
 
       setHovered({
         candle: bar,
         emaValues,
         rsiValue: rsiPt?.value,
         rsiMaValue: rsiMaPt?.value,
+        obvValue: obvPt?.value,
+        obvMaValue: obvMaPt?.value,
       });
     };
 
@@ -478,6 +508,8 @@ export function ChartArea({
       rsiSeriesRef.current = null;
       rsiMaSeriesRef.current = null;
       rsiPriceLinesRef.current = [];
+      obvSeriesRef.current = null;
+      obvMaSeriesRef.current = null;
       chart.remove();
       chartRef.current = null;
     };
@@ -703,7 +735,31 @@ export function ChartArea({
       );
     }
 
-    // RSI + Yellow RSI-based MA on Pane 1
+    // Tear down hidden lower-pane indicators first (Lightweight Charts auto-cleans empty panes)
+    if (!rsiSetting?.visible) {
+      if (rsiMaSeriesRef.current) {
+        chart.removeSeries(rsiMaSeriesRef.current);
+        rsiMaSeriesRef.current = null;
+      }
+      if (rsiSeriesRef.current) {
+        chart.removeSeries(rsiSeriesRef.current);
+        rsiSeriesRef.current = null;
+        rsiPriceLinesRef.current = [];
+      }
+    }
+
+    if (!obvSetting?.visible) {
+      if (obvMaSeriesRef.current) {
+        chart.removeSeries(obvMaSeriesRef.current);
+        obvMaSeriesRef.current = null;
+      }
+      if (obvSeriesRef.current) {
+        chart.removeSeries(obvSeriesRef.current);
+        obvSeriesRef.current = null;
+      }
+    }
+
+    // RSI + Yellow RSI-based MA in its own lower pane
     if (rsiSetting?.visible) {
       const period = Number(rsiSetting.config.period ?? 14);
       const maPeriod = Number(rsiSetting.config.maPeriod ?? 14);
@@ -715,20 +771,14 @@ export function ChartArea({
       const showMa = rsiSetting.config.showMa !== false;
 
       if (!rsiSeriesRef.current) {
-        rsiSeriesRef.current = chart.addSeries(
-          LineSeries,
-          {
-            color: rsiColor,
-            lineWidth: 2,
-            priceLineVisible: false,
-            lastValueVisible: true,
-          },
-          1
-        );
-        const panes = chart.panes();
-        if (panes.length > 1) {
-          panes[1].setStretchFactor(0.26);
-        }
+        const rsiPane = chart.addPane();
+        rsiPane.setStretchFactor(0.26);
+        rsiSeriesRef.current = rsiPane.addSeries(LineSeries, {
+          color: rsiColor,
+          lineWidth: 2,
+          priceLineVisible: false,
+          lastValueVisible: true,
+        });
       } else {
         rsiSeriesRef.current.applyOptions({ color: rsiColor });
       }
@@ -774,17 +824,13 @@ export function ChartArea({
 
       if (showMa) {
         if (!rsiMaSeriesRef.current) {
-          rsiMaSeriesRef.current = chart.addSeries(
-            LineSeries,
-            {
-              color: maColor,
-              lineWidth: 1,
-              priceLineVisible: false,
-              lastValueVisible: false,
-              crosshairMarkerVisible: false,
-            },
-            1
-          );
+          rsiMaSeriesRef.current = rsiSeriesRef.current.getPane().addSeries(LineSeries, {
+            color: maColor,
+            lineWidth: 1,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+          });
         } else {
           rsiMaSeriesRef.current.applyOptions({ color: maColor });
         }
@@ -798,18 +844,62 @@ export function ChartArea({
         chart.removeSeries(rsiMaSeriesRef.current);
         rsiMaSeriesRef.current = null;
       }
-    } else {
-      if (rsiMaSeriesRef.current) {
-        chart.removeSeries(rsiMaSeriesRef.current);
-        rsiMaSeriesRef.current = null;
+    }
+
+    // OBV + optional OBV-based MA in its own lower pane
+    if (obvSetting?.visible) {
+      const obvColor = String(obvSetting.config.color ?? '#26a69a');
+      const rawWidth = Number(obvSetting.config.lineWidth ?? 2);
+      const lineWidth = Math.min(4, Math.max(1, Math.round(rawWidth))) as 1 | 2 | 3 | 4;
+      const showMa = obvSetting.config.showMa === true;
+      const maPeriod = Number(obvSetting.config.maPeriod ?? 20);
+      const maType = obvSetting.config.maType === 'EMA' ? 'EMA' : 'SMA';
+      const maColor = String(obvSetting.config.maColor ?? '#f5c542');
+
+      if (!obvSeriesRef.current) {
+        const obvPane = chart.addPane();
+        obvPane.setStretchFactor(0.24);
+        obvSeriesRef.current = obvPane.addSeries(LineSeries, {
+          color: obvColor,
+          lineWidth,
+          priceFormat: { type: 'volume' },
+          priceLineVisible: false,
+          lastValueVisible: true,
+        });
+      } else {
+        obvSeriesRef.current.applyOptions({ color: obvColor, lineWidth });
       }
-      if (rsiSeriesRef.current) {
-        chart.removeSeries(rsiSeriesRef.current);
-        rsiSeriesRef.current = null;
-        rsiPriceLinesRef.current = [];
-      }
-      if (chart.panes().length > 1) {
-        chart.removePane(1);
+
+      const { obv, ma } = calculateOBV(candles, maPeriod, maType);
+      obvSeriesRef.current.setData(
+        obv.map((p) => ({
+          time: p.time as UTCTimestamp,
+          value: p.value,
+        }))
+      );
+
+      if (showMa) {
+        if (!obvMaSeriesRef.current) {
+          obvMaSeriesRef.current = obvSeriesRef.current.getPane().addSeries(LineSeries, {
+            color: maColor,
+            lineWidth: 1,
+            priceFormat: { type: 'volume' },
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+          });
+        } else {
+          obvMaSeriesRef.current.applyOptions({ color: maColor });
+        }
+        obvMaSeriesRef.current.setData(
+          ma.map((p) => ({
+            time: p.time as UTCTimestamp,
+            value: p.value,
+          }))
+        );
+      } else if (obvMaSeriesRef.current) {
+        chart.removeSeries(obvMaSeriesRef.current);
+        obvMaSeriesRef.current = null;
       }
     }
 
@@ -829,7 +919,7 @@ export function ChartArea({
     }
 
     syncPrimitiveState();
-  }, [candles, chartType, isUsd, rsiSetting, symbol, syncPrimitiveState, timeframe, visibleEmas, volumeSetting]);
+  }, [candles, chartType, isUsd, obvSetting, rsiSetting, symbol, syncPrimitiveState, timeframe, visibleEmas, volumeSetting]);
 
   // 6. Sync drawing overlay state when drawing props/theme change
   useEffect(() => {
@@ -1444,6 +1534,8 @@ export function ChartArea({
   const isUp = displayCandle ? displayCandle.close >= displayCandle.open : true;
   const displayRsi = hovered?.rsiValue ?? latestRsiValues.rsi;
   const displayRsiMa = hovered?.rsiMaValue ?? latestRsiValues.ma;
+  const displayObv = hovered?.obvValue ?? latestObvValues.obv;
+  const displayObvMa = hovered?.obvMaValue ?? latestObvValues.ma;
 
   return (
     <main className="chart-area">
@@ -1494,6 +1586,19 @@ export function ChartArea({
                 <span style={{ color: String(rsiSetting.config.maColor ?? '#f5c542') }}>
                   MA ({String(rsiSetting.config.maPeriod ?? 14)}){' '}
                   {displayRsiMa != null ? displayRsiMa.toFixed(2) : ''}
+                </span>
+              )}
+            </span>
+          )}
+          {obvSetting?.visible && (
+            <span className="rsi-legend-badge">
+              <span style={{ color: String(obvSetting.config.color ?? '#26a69a') }}>
+                OBV {displayObv != null ? fmtVolume(displayObv) : ''}
+              </span>
+              {obvSetting.config.showMa === true && (
+                <span style={{ color: String(obvSetting.config.maColor ?? '#f5c542') }}>
+                  MA ({String(obvSetting.config.maPeriod ?? 20)}){' '}
+                  {displayObvMa != null ? fmtVolume(displayObvMa) : ''}
                 </span>
               )}
             </span>

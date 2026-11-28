@@ -147,3 +147,40 @@ export function calculateRSI(
 
   return { rsi, ma };
 }
+
+/**
+ * Calculates On-Balance Volume (OBV, matching TradingView `ta.obv`) and optional OBV-based MA.
+ */
+export function calculateOBV(
+  candles: Candle[],
+  maPeriod = 20,
+  maType: 'SMA' | 'EMA' = 'SMA'
+): { obv: TimeValuePoint[]; ma: TimeValuePoint[] } {
+  if (candles.length === 0) {
+    return { obv: [], ma: [] };
+  }
+
+  let runningObv = 0;
+  const obv: TimeValuePoint[] = [{ time: candles[0].time, value: 0 }];
+
+  for (let i = 1; i < candles.length; i += 1) {
+    const vol = Number.isFinite(candles[i].volume) && candles[i].volume > 0 ? candles[i].volume : 0;
+    const prevClose = candles[i - 1].close;
+    const close = candles[i].close;
+    if (close > prevClose) {
+      runningObv += vol;
+    } else if (close < prevClose) {
+      runningObv -= vol;
+    }
+    obv.push({ time: candles[i].time, value: runningObv });
+  }
+
+  const ma =
+    maPeriod >= 1
+      ? maType === 'EMA'
+        ? calculateEMAFromValues(obv, maPeriod)
+        : calculateSMAFromValues(obv, maPeriod)
+      : [];
+
+  return { obv, ma };
+}

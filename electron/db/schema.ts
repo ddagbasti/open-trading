@@ -192,6 +192,19 @@ export const SEED_INDICATORS: readonly IndicatorSettingRecord[] = [
     visible: true,
   },
   {
+    id: 'obv-default',
+    indicatorType: 'obv',
+    config: {
+      color: '#26a69a',
+      lineWidth: 2,
+      showMa: false,
+      maPeriod: 20,
+      maType: 'SMA',
+      maColor: '#f5c542',
+    },
+    visible: false,
+  },
+  {
     id: 'volume-default',
     indicatorType: 'volume',
     config: {
