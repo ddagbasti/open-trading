@@ -41,6 +41,8 @@ export type DrawingToolId =
 
 export type DrawableToolId = Exclude<DrawingToolId, 'cursor'>;
 
+export type DrawingPaneId = 'main' | 'volume' | 'rsi' | 'obv';
+
 export interface DrawingToolMeta {
   id: DrawingToolId;
   label: string;
@@ -82,6 +84,8 @@ export interface DrawingRecord {
   id: string;
   symbol: string;
   toolType: DrawableToolId;
+  pane?: DrawingPaneId;
+  timeframe?: Timeframe;
   points: DrawingPoint[];
   style: Record<string, unknown>;
   locked: boolean;

@@ -277,7 +277,7 @@ export function getDrawingHandles(
   drawing: DrawingRecord,
   coords: ChartCoordConverter
 ): HandlePoint[] {
-  if (!isDrawingVisibleInTimeframe(drawing, coords.candles, coords.barIntervalSec)) {
+  if (!isDrawingVisibleInTimeframe(drawing, coords.candles, coords.barIntervalSec, coords.timeframe)) {
     return [];
   }
   const pts = drawing.points;
@@ -397,7 +397,10 @@ export function hitTestDrawing(
   tolerancePx = 8,
   checkHandles = true
 ): HitTestResult | null {
-  if (!drawing.visible || !isDrawingVisibleInTimeframe(drawing, coords.candles, coords.barIntervalSec)) {
+  if (
+    !drawing.visible ||
+    !isDrawingVisibleInTimeframe(drawing, coords.candles, coords.barIntervalSec, coords.timeframe)
+  ) {
     return null;
   }
 

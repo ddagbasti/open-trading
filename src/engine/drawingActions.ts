@@ -79,7 +79,8 @@ export function cloneDrawingRecord(
       ? priceOffset
       : Math.max(Math.abs(source.points[0]?.price ?? 1) * 0.01, 0.01);
 
-  const useLog = options?.logScale === true;
+  const targetPane = source.pane ?? 'main';
+  const useLog = options?.logScale === true && targetPane === 'main';
   const logFactor =
     options?.logPriceFactor && Number.isFinite(options.logPriceFactor) && options.logPriceFactor > 0
       ? options.logPriceFactor
@@ -102,6 +103,9 @@ export function cloneDrawingRecord(
   const shiftPrice = (price: number): number => {
     if (useLog && price > 0) {
       return price * logFactor;
+    }
+    if (targetPane === 'obv') {
+      return price + pShift;
     }
     return price > 0 ? Math.max(price * 0.0001, price + pShift) : price + pShift;
   };

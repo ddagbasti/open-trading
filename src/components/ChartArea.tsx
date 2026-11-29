@@ -9,8 +9,11 @@ import {
   PriceScaleMode,
   createChart,
   type IChartApi,
+  type IPaneApi,
   type IPriceLine,
   type ISeriesApi,
+  type SeriesType,
+  type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { formatSymbolDisplayName, isUsdTrySymbol } from '../../shared/symbolUtils';
@@ -22,6 +25,7 @@ import {
   type DataProvider,
   type DbStatus,
   type DrawableToolId,
+  type DrawingPaneId,
   type DrawingPoint,
   type DrawingRecord,
   type DrawingTemplateRecord,
@@ -33,7 +37,10 @@ import {
 import {
   createChartCoordConverter,
   inferBarIntervalSeconds,
+  isDrawingRenderedInPane,
   snapToCandleOHLC,
+  snapToIndicatorValue,
+  type ChartCoordConverter,
 } from '../engine/drawingCoords';
 import {
   applyBodyDrag,
@@ -44,8 +51,10 @@ import { DrawingOverlayPrimitive } from '../engine/drawingPrimitive';
 import {
   createInitialPositionPoints,
   getDefaultDrawingStyle,
+  getDrawingPane,
   getRequiredPointCount,
   isSupportedDrawingTool,
+  isToolAllowedInPane,
 } from '../engine/drawingTypes';
 import { calculateEMA, calculateOBV, calculateRSI } from '../engine/indicators';
 import { formatChartCrosshairTime, formatChartTickMark } from '../engine/timeFormat';
@@ -103,12 +112,15 @@ interface InlineTextEditorState {
   x: number;
   y: number;
   point: DrawingPoint;
+  pane: DrawingPaneId;
+  timeframe?: Timeframe;
   existingId?: string;
   value: string;
 }
 
 interface DragSession {
   drawing: DrawingRecord;
+  paneId: DrawingPaneId;
   mode: 'handle' | 'move';
   handleIndex?: number;
   startScreen: { x: number; y: number };
@@ -116,6 +128,18 @@ interface DragSession {
   previewDrawing: DrawingRecord;
   moved: boolean;
 }
+
+interface ActivePaneContext {
+  paneId: DrawingPaneId;
+  series: ISeriesApi<SeriesType>;
+  pane: IPaneApi<Time>;
+  topViewport: number;
+  topLocal: number;
+  width: number;
+  height: number;
+}
+
+const ALL_PANE_IDS: readonly DrawingPaneId[] = ['main', 'volume', 'rsi', 'obv'];
 
 function makeDrawingId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -240,7 +264,11 @@ export function ChartArea({
   const rsiPriceLinesRef = useRef<IPriceLine[]>([]);
   const obvSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const obvMaSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const primitiveRef = useRef<DrawingOverlayPrimitive | null>(null);
+  const primitivesRef = useRef<Partial<Record<DrawingPaneId, DrawingOverlayPrimitive>>>({});
+  const volumeValuesByTimeRef = useRef<Map<number, number>>(new Map());
+  const rsiValuesByTimeRef = useRef<Map<number, number>>(new Map());
+  const obvValuesByTimeRef = useRef<Map<number, number>>(new Map());
+  const activeVerticalPaneRef = useRef<DrawingPaneId>('main');
 
   const candlesByTimeRef = useRef<Map<number, Candle>>(new Map());
   const fittedContextRef = useRef<string>('');
@@ -296,38 +324,106 @@ export function ChartArea({
     onToolComplete,
   };
 
-  const draftRef = useRef<{ drawing: DrawingRecord; confirmedCount: number } | null>(null);
+  const draftRef = useRef<{
+    drawing: DrawingRecord;
+    confirmedCount: number;
+    paneId: DrawingPaneId;
+  } | null>(null);
   const dragRef = useRef<DragSession | null>(null);
   const hoverStateRef = useRef<{
     hoveredId: string | null;
     hoveredHandle: number | null;
+    hoveredPane: DrawingPaneId | null;
     magnetPoint: { x: number; y: number } | null;
-  }>({ hoveredId: null, hoveredHandle: null, magnetPoint: null });
+    magnetPane: DrawingPaneId | null;
+  }>({
+    hoveredId: null,
+    hoveredHandle: null,
+    hoveredPane: null,
+    magnetPoint: null,
+    magnetPane: null,
+  });
 
   const isUsd = isUsdTrySymbol(symbol);
   const isUsdRef = useRef(isUsd);
   isUsdRef.current = isUsd;
 
-  const syncPrimitiveState = useCallback(
-    (overrideDrawings?: DrawingRecord[]) => {
-      const primitive = primitiveRef.current;
-      if (!primitive) return;
-      primitive.setState({
-        drawings: overrideDrawings ?? drawingsRef.current,
-        draftDrawing: draftRef.current?.drawing ?? null,
-        selectedId: selectedIdRef.current,
-        hoveredId: hoverStateRef.current.hoveredId,
-        hoveredHandle: hoverStateRef.current.hoveredHandle,
-        magnetPoint: hoverStateRef.current.magnetPoint,
-        candles: candlesRef.current,
-        timeframe: timeframeRef.current,
-        hideAll: hideAllRef.current,
-        lockAll: lockAllRef.current,
-        theme: themeRef.current,
-        isUsd: isUsdRef.current,
-      });
+  const getSeriesForPane = useCallback((paneId: DrawingPaneId): ISeriesApi<SeriesType> | null => {
+    switch (paneId) {
+      case 'main':
+        return mainSeriesRef.current;
+      case 'volume':
+        return volumeSeriesRef.current;
+      case 'rsi':
+        return rsiSeriesRef.current;
+      case 'obv':
+        return obvSeriesRef.current;
+    }
+  }, []);
+
+  const ensurePrimitive = useCallback((paneId: DrawingPaneId): DrawingOverlayPrimitive => {
+    let primitive = primitivesRef.current[paneId];
+    if (!primitive) {
+      primitive = new DrawingOverlayPrimitive();
+      primitivesRef.current[paneId] = primitive;
+    }
+    return primitive;
+  }, []);
+
+  const detachPrimitive = useCallback(
+    (paneId: DrawingPaneId, series: ISeriesApi<SeriesType> | null) => {
+      const primitive = primitivesRef.current[paneId];
+      if (primitive && series) {
+        try {
+          series.detachPrimitive(primitive);
+        } catch {
+          // Series might already be removed
+        }
+      }
     },
     []
+  );
+
+  const syncPrimitiveState = useCallback(
+    (overrideDrawings?: DrawingRecord[]) => {
+      const sourceDrawings = overrideDrawings ?? drawingsRef.current;
+      const currentTf = timeframeRef.current;
+
+      for (const paneId of ALL_PANE_IDS) {
+        const primitive = primitivesRef.current[paneId];
+        const series = getSeriesForPane(paneId);
+        if (!primitive || !series) continue;
+
+        const paneDrawings = sourceDrawings.filter((d) =>
+          isDrawingRenderedInPane(d, paneId, currentTf)
+        );
+        const draft = draftRef.current;
+        const draftForPane =
+          draft && (draft.drawing.toolType === 'vertical_line' || draft.paneId === paneId)
+            ? draft.drawing
+            : null;
+        const isHoveredPane = hoverStateRef.current.hoveredPane === paneId;
+        const isMagnetPane = hoverStateRef.current.magnetPane === paneId;
+
+        primitive.setState({
+          paneId,
+          verticalHandlePane: activeVerticalPaneRef.current,
+          drawings: paneDrawings,
+          draftDrawing: draftForPane,
+          selectedId: selectedIdRef.current,
+          hoveredId: isHoveredPane ? hoverStateRef.current.hoveredId : null,
+          hoveredHandle: isHoveredPane ? hoverStateRef.current.hoveredHandle : null,
+          magnetPoint: isMagnetPane ? hoverStateRef.current.magnetPoint : null,
+          candles: candlesRef.current,
+          timeframe: currentTf,
+          hideAll: hideAllRef.current,
+          lockAll: lockAllRef.current,
+          theme: themeRef.current,
+          isUsd: isUsdRef.current,
+        });
+      }
+    },
+    [getSeriesForPane]
   );
   const displaySymbol = formatSymbolDisplayName(symbol);
   const showSeconds = timeframe === '15m' || timeframe === '1h' || timeframe === '2h' || timeframe === '4h';
@@ -502,6 +598,10 @@ export function ChartArea({
     return () => {
       observer.disconnect();
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
+      detachPrimitive('main', mainSeriesRef.current);
+      detachPrimitive('volume', volumeSeriesRef.current);
+      detachPrimitive('rsi', rsiSeriesRef.current);
+      detachPrimitive('obv', obvSeriesRef.current);
       emaSeriesMapRef.current.clear();
       mainSeriesRef.current = null;
       volumeSeriesRef.current = null;
@@ -513,7 +613,7 @@ export function ChartArea({
       chart.remove();
       chartRef.current = null;
     };
-  }, []);
+  }, [detachPrimitive]);
 
   // 2. Apply theme and timeScale options without recreating chart
   useEffect(() => {
@@ -569,9 +669,7 @@ export function ChartArea({
     if (!chart) return;
 
     if (mainSeriesRef.current) {
-      if (primitiveRef.current) {
-        mainSeriesRef.current.detachPrimitive(primitiveRef.current);
-      }
+      detachPrimitive('main', mainSeriesRef.current);
       chart.removeSeries(mainSeriesRef.current);
       mainSeriesRef.current = null;
     }
@@ -613,12 +711,9 @@ export function ChartArea({
       mainSeriesRef.current = series;
     }
 
-    if (!primitiveRef.current) {
-      primitiveRef.current = new DrawingOverlayPrimitive();
-    }
-    mainSeriesRef.current.attachPrimitive(primitiveRef.current);
+    mainSeriesRef.current.attachPrimitive(ensurePrimitive('main'));
     syncPrimitiveState();
-  }, [chartType, isUsd, syncPrimitiveState]);
+  }, [chartType, detachPrimitive, ensurePrimitive, isUsd, syncPrimitiveState]);
 
   // 5. Populate candles, EMA, Volume overlay & RSI pane
   useEffect(() => {
@@ -658,39 +753,6 @@ export function ChartArea({
           value: c.close,
         }))
       );
-    }
-
-    // Volume overlay on Pane 0
-    if (volumeSetting?.visible) {
-      const upColor = String(volumeSetting.config.upColor ?? 'rgba(8, 153, 129, 0.45)');
-      const downColor = String(volumeSetting.config.downColor ?? 'rgba(242, 54, 69, 0.45)');
-
-      if (!volumeSeriesRef.current) {
-        volumeSeriesRef.current = chart.addSeries(
-          HistogramSeries,
-          {
-            priceFormat: { type: 'volume' },
-            priceScaleId: 'volume',
-            lastValueVisible: false,
-            priceLineVisible: false,
-          },
-          0
-        );
-        chart.priceScale('volume', 0).applyOptions({
-          scaleMargins: { top: 0.78, bottom: 0 },
-        });
-      }
-
-      volumeSeriesRef.current.setData(
-        candles.map((c) => ({
-          time: c.time as UTCTimestamp,
-          value: c.volume,
-          color: c.close >= c.open ? upColor : downColor,
-        }))
-      );
-    } else if (volumeSeriesRef.current) {
-      chart.removeSeries(volumeSeriesRef.current);
-      volumeSeriesRef.current = null;
     }
 
     // Multiple EMAs on Pane 0
@@ -736,15 +798,24 @@ export function ChartArea({
     }
 
     // Tear down hidden lower-pane indicators first (Lightweight Charts auto-cleans empty panes)
+    if (!volumeSetting?.visible && volumeSeriesRef.current) {
+      detachPrimitive('volume', volumeSeriesRef.current);
+      chart.removeSeries(volumeSeriesRef.current);
+      volumeSeriesRef.current = null;
+      volumeValuesByTimeRef.current.clear();
+    }
+
     if (!rsiSetting?.visible) {
       if (rsiMaSeriesRef.current) {
         chart.removeSeries(rsiMaSeriesRef.current);
         rsiMaSeriesRef.current = null;
       }
       if (rsiSeriesRef.current) {
+        detachPrimitive('rsi', rsiSeriesRef.current);
         chart.removeSeries(rsiSeriesRef.current);
         rsiSeriesRef.current = null;
         rsiPriceLinesRef.current = [];
+        rsiValuesByTimeRef.current.clear();
       }
     }
 
@@ -754,9 +825,45 @@ export function ChartArea({
         obvMaSeriesRef.current = null;
       }
       if (obvSeriesRef.current) {
+        detachPrimitive('obv', obvSeriesRef.current);
         chart.removeSeries(obvSeriesRef.current);
         obvSeriesRef.current = null;
+        obvValuesByTimeRef.current.clear();
       }
+    }
+
+    // Volume in its own lower pane
+    if (volumeSetting?.visible) {
+      const upColor = String(volumeSetting.config.upColor ?? 'rgba(8, 153, 129, 0.45)');
+      const downColor = String(volumeSetting.config.downColor ?? 'rgba(242, 54, 69, 0.45)');
+
+      if (!volumeSeriesRef.current) {
+        const volPane = chart.addPane();
+        volPane.setStretchFactor(0.2);
+        volumeSeriesRef.current = volPane.addSeries(HistogramSeries, {
+          priceFormat: { type: 'volume' },
+          lastValueVisible: true,
+          priceLineVisible: false,
+        });
+        volPane.priceScale('right').applyOptions({
+          scaleMargins: { top: 0.12, bottom: 0 },
+        });
+        volumeSeriesRef.current.attachPrimitive(ensurePrimitive('volume'));
+      }
+
+      const volMap = new Map<number, number>();
+      for (const c of candles) {
+        volMap.set(c.time, c.volume);
+      }
+      volumeValuesByTimeRef.current = volMap;
+
+      volumeSeriesRef.current.setData(
+        candles.map((c) => ({
+          time: c.time as UTCTimestamp,
+          value: c.volume,
+          color: c.close >= c.open ? upColor : downColor,
+        }))
+      );
     }
 
     // RSI + Yellow RSI-based MA in its own lower pane
@@ -779,6 +886,7 @@ export function ChartArea({
           priceLineVisible: false,
           lastValueVisible: true,
         });
+        rsiSeriesRef.current.attachPrimitive(ensurePrimitive('rsi'));
       } else {
         rsiSeriesRef.current.applyOptions({ color: rsiColor });
       }
@@ -815,6 +923,12 @@ export function ChartArea({
       ];
 
       const { rsi, ma } = calculateRSI(candles, period, maPeriod, maType);
+      const rsiMap = new Map<number, number>();
+      for (const p of rsi) {
+        rsiMap.set(p.time, p.value);
+      }
+      rsiValuesByTimeRef.current = rsiMap;
+
       rsiSeriesRef.current.setData(
         rsi.map((p) => ({
           time: p.time as UTCTimestamp,
@@ -866,11 +980,18 @@ export function ChartArea({
           priceLineVisible: false,
           lastValueVisible: true,
         });
+        obvSeriesRef.current.attachPrimitive(ensurePrimitive('obv'));
       } else {
         obvSeriesRef.current.applyOptions({ color: obvColor, lineWidth });
       }
 
       const { obv, ma } = calculateOBV(candles, maPeriod, maType);
+      const obvMap = new Map<number, number>();
+      for (const p of obv) {
+        obvMap.set(p.time, p.value);
+      }
+      obvValuesByTimeRef.current = obvMap;
+
       obvSeriesRef.current.setData(
         obv.map((p) => ({
           time: p.time as UTCTimestamp,
@@ -919,7 +1040,7 @@ export function ChartArea({
     }
 
     syncPrimitiveState();
-  }, [candles, chartType, isUsd, obvSetting, rsiSetting, symbol, syncPrimitiveState, timeframe, visibleEmas, volumeSetting]);
+  }, [candles, chartType, detachPrimitive, ensurePrimitive, isUsd, obvSetting, rsiSetting, symbol, syncPrimitiveState, timeframe, visibleEmas, volumeSetting]);
 
   // 6. Sync drawing overlay state when drawing props/theme change
   useEffect(() => {
@@ -940,6 +1061,7 @@ export function ChartArea({
   useEffect(() => {
     draftRef.current = null;
     hoverStateRef.current.magnetPoint = null;
+    hoverStateRef.current.magnetPane = null;
     setContextMenu(null);
     if (hostRef.current) {
       hostRef.current.style.cursor =
@@ -956,57 +1078,152 @@ export function ChartArea({
     const container = hostRef.current;
     if (!container) return;
 
-    const getPaneMetrics = () => {
+    const getPaneMetrics = (paneId: DrawingPaneId): ActivePaneContext | null => {
       const chart = chartRef.current;
-      const width = chart ? chart.timeScale().width() : container.clientWidth;
-      const pane0 = chart?.panes()[0];
-      const height = pane0 ? pane0.getHeight() : container.clientHeight;
-      return { width, height };
+      const series = getSeriesForPane(paneId);
+      if (!chart || !series) return null;
+
+      const width = chart.timeScale().width();
+      if (width <= 0) return null;
+
+      const pane = series.getPane();
+      const containerRect = container.getBoundingClientRect();
+      const paneEl = pane.getHTMLElement();
+
+      if (paneEl) {
+        const elRect = paneEl.getBoundingClientRect();
+        const height = elRect.height > 0 ? elRect.height : pane.getHeight();
+        if (height <= 0) return null;
+        return {
+          paneId,
+          series,
+          pane,
+          topViewport: elRect.top,
+          topLocal: elRect.top - containerRect.top,
+          width,
+          height,
+        };
+      }
+
+      const panes = chart.panes();
+      const targetIdx = pane.paneIndex();
+      let offset = 0;
+      for (let i = 0; i < panes.length; i++) {
+        if (i < targetIdx) {
+          offset += panes[i].getHeight();
+        }
+      }
+      const height = pane.getHeight();
+      if (height <= 0) return null;
+      return {
+        paneId,
+        series,
+        pane,
+        topViewport: containerRect.top + offset,
+        topLocal: offset,
+        width,
+        height,
+      };
     };
 
-    const getCoords = () => {
+    const resolvePaneAtClientPoint = (
+      clientX: number,
+      clientY: number
+    ): (ActivePaneContext & { localX: number; localY: number }) | null => {
+      const containerRect = container.getBoundingClientRect();
+      const localX = clientX - containerRect.left;
+      if (localX < 0) return null;
+
+      for (const paneId of ALL_PANE_IDS) {
+        const ctx = getPaneMetrics(paneId);
+        if (!ctx) continue;
+        if (localX > ctx.width) continue;
+        if (clientY >= ctx.topViewport && clientY <= ctx.topViewport + ctx.height) {
+          return {
+            ...ctx,
+            localX,
+            localY: clientY - ctx.topViewport,
+          };
+        }
+      }
+      return null;
+    };
+
+    const getCoordsForPane = (paneCtx: ActivePaneContext): ChartCoordConverter | null => {
       const chart = chartRef.current;
-      const series = mainSeriesRef.current;
-      if (!chart || !series) return null;
-      const { width, height } = getPaneMetrics();
-      if (width <= 0 || height <= 0) return null;
+      if (!chart) return null;
       return createChartCoordConverter(
         chart,
-        series,
+        paneCtx.series,
         candlesRef.current,
         timeframeRef.current,
-        width,
-        height
+        paneCtx.width,
+        paneCtx.height
       );
     };
 
-    const resolvePoint = (x: number, y: number) => {
-      const coords = getCoords();
+    const getValuesMapForPane = (paneId: DrawingPaneId): ReadonlyMap<number, number> | null => {
+      switch (paneId) {
+        case 'volume':
+          return volumeValuesByTimeRef.current;
+        case 'rsi':
+          return rsiValuesByTimeRef.current;
+        case 'obv':
+          return obvValuesByTimeRef.current;
+        default:
+          return null;
+      }
+    };
+
+    const resolvePoint = (paneCtx: ActivePaneContext, localX: number, localY: number) => {
+      const coords = getCoordsForPane(paneCtx);
       if (!coords) return null;
 
       if (magnetRef.current) {
-        const logical = coords.xToLogical(x);
+        const logical = coords.xToLogical(localX);
         if (logical !== null) {
-          const snap = snapToCandleOHLC(
-            logical,
-            y,
-            coords.candles,
-            coords.priceToY,
-            coords.logicalToX
-          );
-          if (snap.snapped && snap.time !== undefined && snap.price !== undefined) {
-            return {
-              coords,
-              point: { time: snap.time, price: snap.price },
-              magnetPoint:
-                snap.x !== undefined && snap.y !== undefined ? { x: snap.x, y: snap.y } : null,
-            };
+          if (paneCtx.paneId === 'main') {
+            const snap = snapToCandleOHLC(
+              logical,
+              localY,
+              coords.candles,
+              coords.priceToY,
+              coords.logicalToX
+            );
+            if (snap.snapped && snap.time !== undefined && snap.price !== undefined) {
+              return {
+                coords,
+                point: { time: snap.time, price: snap.price },
+                magnetPoint:
+                  snap.x !== undefined && snap.y !== undefined ? { x: snap.x, y: snap.y } : null,
+              };
+            }
+          } else {
+            const valuesMap = getValuesMapForPane(paneCtx.paneId);
+            if (valuesMap) {
+              const snap = snapToIndicatorValue(
+                logical,
+                localY,
+                coords.candles,
+                valuesMap,
+                coords.priceToY,
+                coords.logicalToX
+              );
+              if (snap.snapped && snap.time !== undefined && snap.price !== undefined) {
+                return {
+                  coords,
+                  point: { time: snap.time, price: snap.price },
+                  magnetPoint:
+                    snap.x !== undefined && snap.y !== undefined ? { x: snap.x, y: snap.y } : null,
+                };
+              }
+            }
           }
         }
       }
 
-      const time = coords.xToTime(x, true);
-      const price = coords.yToPrice(y);
+      const time = coords.xToTime(localX, true);
+      const price = coords.yToPrice(localY);
       if (time === null || price === null) return null;
       return {
         coords,
@@ -1024,29 +1241,82 @@ export function ChartArea({
         return;
       }
       setContextMenu(null);
-      const rect = container.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      const { width, height } = getPaneMetrics();
-      if (x < 0 || x > width || y < 0 || y > height) return;
 
       const tool = activeToolRef.current;
 
-      if (tool !== 'cursor') {
-        if (!isSupportedDrawingTool(tool)) return;
+      // If a multi-point draft is active, anchor subsequent clicks in the draft's pane
+      if (draftRef.current && tool !== 'cursor') {
+        const activeDraft = draftRef.current;
+        const paneCtx = getPaneMetrics(activeDraft.paneId);
+        if (!paneCtx) return;
+        const containerRect = container.getBoundingClientRect();
+        const localX = Math.max(0, Math.min(paneCtx.width, e.clientX - containerRect.left));
+        const localY = Math.max(0, Math.min(paneCtx.height, e.clientY - paneCtx.topViewport));
         e.stopPropagation();
 
-        const resolved = resolvePoint(x, y);
+        const resolved = resolvePoint(paneCtx, localX, localY);
+        if (!resolved) return;
+
+        const { point } = resolved;
+        if (tool === 'parallel_channel' && activeDraft.confirmedCount === 1) {
+          const prev = activeDraft.drawing;
+          draftRef.current = {
+            paneId: activeDraft.paneId,
+            drawing: {
+              ...prev,
+              points: [prev.points[0], point, { ...point }],
+            },
+            confirmedCount: 2,
+          };
+          syncPrimitiveState();
+          return;
+        }
+
+        const draft = activeDraft.drawing;
+        const finalizedPoints = draft.points.slice(0, -1).concat(point);
+        const finalRecord: DrawingRecord = {
+          ...draft,
+          points: finalizedPoints,
+          updatedAt: Date.now(),
+        };
+        draftRef.current = null;
+        hoverStateRef.current.magnetPoint = null;
+        hoverStateRef.current.magnetPane = null;
+        callbacksRef.current.onCreateDrawing(finalRecord);
+        callbacksRef.current.onSelectDrawing(finalRecord.id);
+        callbacksRef.current.onToolComplete();
+        return;
+      }
+
+      const paneHit = resolvePaneAtClientPoint(e.clientX, e.clientY);
+      if (!paneHit) return;
+
+      if (tool !== 'cursor') {
+        if (!isSupportedDrawingTool(tool)) return;
+        if (!isToolAllowedInPane(tool, paneHit.paneId)) return;
+        e.stopPropagation();
+
+        const resolved = resolvePoint(paneHit, paneHit.localX, paneHit.localY);
         if (!resolved) return;
 
         const { coords, point } = resolved;
+        const drawingPane: DrawingPaneId = tool === 'vertical_line' ? 'main' : paneHit.paneId;
+        const drawingTf =
+          tool === 'vertical_line' || drawingPane === 'main' ? undefined : timeframeRef.current;
+
+        if (tool === 'vertical_line') {
+          activeVerticalPaneRef.current = paneHit.paneId;
+        }
 
         if (tool === 'text') {
           e.preventDefault();
+          const containerHeight = container.clientHeight;
           setInlineText({
-            x: Math.max(8, Math.min(width - 180, x)),
-            y: Math.max(8, Math.min(height - 60, y)),
+            x: Math.max(8, Math.min(paneHit.width - 180, paneHit.localX)),
+            y: Math.max(8, Math.min(containerHeight - 60, paneHit.topLocal + paneHit.localY)),
             point,
+            pane: drawingPane,
+            timeframe: drawingTf,
             value: '',
           });
           return;
@@ -1059,19 +1329,22 @@ export function ChartArea({
 
         if (tool === 'long_position' || tool === 'short_position') {
           const topPrice = coords.yToPrice(0);
-          const botPrice = coords.yToPrice(height);
+          const botPrice = coords.yToPrice(paneHit.height);
           const span =
             topPrice !== null && botPrice !== null ? Math.abs(topPrice - botPrice) : 0;
           const pts = createInitialPositionPoints(
             tool === 'long_position' ? 'long' : 'short',
             point,
             span,
-            coords.barIntervalSec
+            coords.barIntervalSec,
+            drawingPane !== 'main'
           );
           const record: DrawingRecord = {
             id: makeDrawingId(),
             symbol: symbolRef.current,
             toolType: tool,
+            pane: drawingPane,
+            ...(drawingTf ? { timeframe: drawingTf } : {}),
             points: pts,
             style,
             locked: false,
@@ -1092,6 +1365,8 @@ export function ChartArea({
             id: makeDrawingId(),
             symbol: symbolRef.current,
             toolType: tool as DrawableToolId,
+            pane: drawingPane,
+            ...(drawingTf ? { timeframe: drawingTf } : {}),
             points: [point],
             style,
             locked: false,
@@ -1106,76 +1381,55 @@ export function ChartArea({
           return;
         }
 
-        // Multi-point tools: 2 clicks (trend_line, fib_retracement, rectangle, measure) or 3 clicks (parallel_channel)
-        if (!draftRef.current) {
-          const draft: DrawingRecord = {
-            id: makeDrawingId(),
-            symbol: symbolRef.current,
-            toolType: tool as DrawableToolId,
-            points: [point, { ...point }],
-            style,
-            locked: false,
-            visible: true,
-            zIndex: nextZ,
-            createdAt: now,
-            updatedAt: now,
-          };
-          draftRef.current = { drawing: draft, confirmedCount: 1 };
-          syncPrimitiveState();
-          return;
-        }
-
-        if (tool === 'parallel_channel' && draftRef.current.confirmedCount === 1) {
-          const prev = draftRef.current.drawing;
-          draftRef.current = {
-            drawing: {
-              ...prev,
-              points: [prev.points[0], point, { ...point }],
-            },
-            confirmedCount: 2,
-          };
-          syncPrimitiveState();
-          return;
-        }
-
-        // Finalize multi-point draft
-        const draft = draftRef.current.drawing;
-        const finalizedPoints = draft.points.slice(0, -1).concat(point);
-        const finalRecord: DrawingRecord = {
-          ...draft,
-          points: finalizedPoints,
-          updatedAt: Date.now(),
+        // Multi-point tools: 2 clicks (trend_line, fib_retracement, rectangle, measure, frvp) or 3 clicks (parallel_channel)
+        const draft: DrawingRecord = {
+          id: makeDrawingId(),
+          symbol: symbolRef.current,
+          toolType: tool as DrawableToolId,
+          pane: drawingPane,
+          ...(drawingTf ? { timeframe: drawingTf } : {}),
+          points: [point, { ...point }],
+          style,
+          locked: false,
+          visible: true,
+          zIndex: nextZ,
+          createdAt: now,
+          updatedAt: now,
         };
-        draftRef.current = null;
-        hoverStateRef.current.magnetPoint = null;
-        callbacksRef.current.onCreateDrawing(finalRecord);
-        callbacksRef.current.onSelectDrawing(finalRecord.id);
-        callbacksRef.current.onToolComplete();
+        draftRef.current = { drawing: draft, confirmedCount: 1, paneId: paneHit.paneId };
+        syncPrimitiveState();
         return;
       }
 
-      // Cursor mode: hit test drawings
-      const coords = getCoords();
+      // Cursor mode: hit test drawings inside the targeted pane
+      const coords = getCoordsForPane(paneHit);
       if (!coords) return;
+      const paneDrawings = drawingsRef.current.filter((d) =>
+        isDrawingRenderedInPane(d, paneHit.paneId, timeframeRef.current)
+      );
 
       const hit = hitTestDrawings(
-        x,
-        y,
-        drawingsRef.current,
+        paneHit.localX,
+        paneHit.localY,
+        paneDrawings,
         coords,
         selectedIdRef.current,
         hideAllRef.current
       );
       if (hit) {
-        callbacksRef.current.onSelectDrawing(hit.drawingId);
         const target = drawingsRef.current.find((d) => d.id === hit.drawingId);
+        if (target?.toolType === 'vertical_line') {
+          activeVerticalPaneRef.current = paneHit.paneId;
+        }
+        callbacksRef.current.onSelectDrawing(hit.drawingId);
         if (target && !lockAllRef.current && !target.locked) {
           e.stopPropagation();
           dragRef.current = {
             drawing: target,
+            paneId: paneHit.paneId,
             mode: hit.part,
             handleIndex: hit.handleIndex,
-            startScreen: { x, y },
+            startScreen: { x: paneHit.localX, y: paneHit.localY },
             originalPoints: target.points.map((p) => ({ ...p })),
             previewDrawing: target,
             moved: false,
@@ -1188,25 +1442,35 @@ export function ChartArea({
     };
 
     const handlePointerMove = (e: PointerEvent) => {
-      const rect = container.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
+      const containerRect = container.getBoundingClientRect();
 
       // Active drag session
       const drag = dragRef.current;
       if (drag) {
-        const coords = getCoords();
+        const paneCtx = getPaneMetrics(drag.paneId);
+        if (!paneCtx) return;
+        const coords = getCoordsForPane(paneCtx);
         if (!coords) return;
+
+        const localX = e.clientX - containerRect.left;
+        const localY = e.clientY - paneCtx.topViewport;
 
         let nextPoints: DrawingPoint[];
         if (drag.mode === 'handle' && drag.handleIndex !== undefined) {
-          const resolved = resolvePoint(x, y);
+          const resolved = resolvePoint(paneCtx, localX, localY);
           if (!resolved) return;
           hoverStateRef.current.magnetPoint = resolved.magnetPoint;
+          hoverStateRef.current.magnetPane = resolved.magnetPoint ? drag.paneId : null;
           nextPoints = applyHandleDrag(drag.drawing, drag.handleIndex, resolved.point, coords);
         } else {
           hoverStateRef.current.magnetPoint = null;
-          nextPoints = applyBodyDrag(drag.originalPoints, drag.startScreen, { x, y }, coords);
+          hoverStateRef.current.magnetPane = null;
+          nextPoints = applyBodyDrag(
+            drag.originalPoints,
+            drag.startScreen,
+            { x: localX, y: localY },
+            coords
+          );
         }
 
         drag.previewDrawing = {
@@ -1223,71 +1487,107 @@ export function ChartArea({
         return;
       }
 
-      const { width, height } = getPaneMetrics();
-      const inPane = x >= 0 && x <= width && y >= 0 && y <= height;
       const tool = activeToolRef.current;
 
       // Active multi-point draft preview
-      if (draftRef.current && inPane) {
-        const resolved = resolvePoint(x, y);
-        if (resolved) {
-          hoverStateRef.current.magnetPoint = resolved.magnetPoint;
-          const prev = draftRef.current.drawing;
-          const nextPts = prev.points.slice(0, -1).concat(resolved.point);
-          draftRef.current = {
-            ...draftRef.current,
-            drawing: { ...prev, points: nextPts },
-          };
-          syncPrimitiveState();
+      if (draftRef.current) {
+        const activeDraft = draftRef.current;
+        const paneCtx = getPaneMetrics(activeDraft.paneId);
+        if (paneCtx) {
+          const localX = Math.max(0, Math.min(paneCtx.width, e.clientX - containerRect.left));
+          const localY = Math.max(0, Math.min(paneCtx.height, e.clientY - paneCtx.topViewport));
+          const resolved = resolvePoint(paneCtx, localX, localY);
+          if (resolved) {
+            hoverStateRef.current.magnetPoint = resolved.magnetPoint;
+            hoverStateRef.current.magnetPane = resolved.magnetPoint ? activeDraft.paneId : null;
+            const prev = activeDraft.drawing;
+            const nextPts = prev.points.slice(0, -1).concat(resolved.point);
+            draftRef.current = {
+              ...activeDraft,
+              drawing: { ...prev, points: nextPts },
+            };
+            syncPrimitiveState();
+          }
         }
         return;
       }
 
-      if (!inPane) {
+      const paneHit = resolvePaneAtClientPoint(e.clientX, e.clientY);
+      if (!paneHit) {
         if (
           hoverStateRef.current.hoveredId !== null ||
           hoverStateRef.current.hoveredHandle !== null ||
-          hoverStateRef.current.magnetPoint !== null
+          hoverStateRef.current.hoveredPane !== null ||
+          hoverStateRef.current.magnetPoint !== null ||
+          hoverStateRef.current.magnetPane !== null
         ) {
-          hoverStateRef.current = { hoveredId: null, hoveredHandle: null, magnetPoint: null };
+          hoverStateRef.current = {
+            hoveredId: null,
+            hoveredHandle: null,
+            hoveredPane: null,
+            magnetPoint: null,
+            magnetPane: null,
+          };
           syncPrimitiveState();
+        }
+        if (tool === 'cursor') {
+          container.style.cursor = '';
         }
         return;
       }
 
       if (tool !== 'cursor') {
-        if (isSupportedDrawingTool(tool) && magnetRef.current) {
-          const resolved = resolvePoint(x, y);
-          const nextMag = resolved?.magnetPoint ?? null;
-          hoverStateRef.current.magnetPoint = nextMag;
+        const allowed = isToolAllowedInPane(tool, paneHit.paneId);
+        container.style.cursor = !isSupportedDrawingTool(tool)
+          ? ''
+          : allowed
+            ? 'crosshair'
+            : 'not-allowed';
+
+        if (allowed && magnetRef.current) {
+          const resolved = resolvePoint(paneHit, paneHit.localX, paneHit.localY);
+          hoverStateRef.current.magnetPoint = resolved?.magnetPoint ?? null;
+          hoverStateRef.current.magnetPane = resolved?.magnetPoint ? paneHit.paneId : null;
+          syncPrimitiveState();
+        } else if (hoverStateRef.current.magnetPoint !== null || hoverStateRef.current.magnetPane !== null) {
+          hoverStateRef.current.magnetPoint = null;
+          hoverStateRef.current.magnetPane = null;
           syncPrimitiveState();
         }
         return;
       }
 
       // Cursor hover hit-testing
-      const coords = getCoords();
+      const coords = getCoordsForPane(paneHit);
       if (!coords) return;
+      const paneDrawings = drawingsRef.current.filter((d) =>
+        isDrawingRenderedInPane(d, paneHit.paneId, timeframeRef.current)
+      );
       const hit = hitTestDrawings(
-        x,
-        y,
-        drawingsRef.current,
+        paneHit.localX,
+        paneHit.localY,
+        paneDrawings,
         coords,
         selectedIdRef.current,
         hideAllRef.current
       );
       const nextHovId = hit ? hit.drawingId : null;
       const nextHovHandle = hit && hit.part === 'handle' ? (hit.handleIndex ?? null) : null;
+      const nextHovPane = hit ? paneHit.paneId : null;
 
       if (
         hoverStateRef.current.hoveredId !== nextHovId ||
         hoverStateRef.current.hoveredHandle !== nextHovHandle ||
-        hoverStateRef.current.magnetPoint !== null
+        hoverStateRef.current.hoveredPane !== nextHovPane ||
+        hoverStateRef.current.magnetPoint !== null ||
+        hoverStateRef.current.magnetPane !== null
       ) {
         hoverStateRef.current = {
           hoveredId: nextHovId,
           hoveredHandle: nextHovHandle,
+          hoveredPane: nextHovPane,
           magnetPoint: null,
+          magnetPane: null,
         };
         syncPrimitiveState();
       }
@@ -1306,6 +1606,7 @@ export function ChartArea({
       if (!drag) return;
       dragRef.current = null;
       hoverStateRef.current.magnetPoint = null;
+      hoverStateRef.current.magnetPane = null;
       chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
       if (drag.moved) {
         callbacksRef.current.onUpdateDrawing(drag.previewDrawing, false);
@@ -1316,15 +1617,17 @@ export function ChartArea({
 
     const handleDoubleClick = (e: MouseEvent) => {
       if (activeToolRef.current !== 'cursor') return;
-      const rect = container.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      const coords = getCoords();
+      const paneHit = resolvePaneAtClientPoint(e.clientX, e.clientY);
+      if (!paneHit) return;
+      const coords = getCoordsForPane(paneHit);
       if (!coords) return;
+      const paneDrawings = drawingsRef.current.filter((d) =>
+        isDrawingRenderedInPane(d, paneHit.paneId, timeframeRef.current)
+      );
       const hit = hitTestDrawings(
-        x,
-        y,
-        drawingsRef.current,
+        paneHit.localX,
+        paneHit.localY,
+        paneDrawings,
         coords,
         selectedIdRef.current,
         hideAllRef.current
@@ -1333,6 +1636,9 @@ export function ChartArea({
       const target = drawingsRef.current.find((d) => d.id === hit.drawingId);
       if (!target) return;
 
+      if (target.toolType === 'vertical_line') {
+        activeVerticalPaneRef.current = paneHit.paneId;
+      }
       callbacksRef.current.onSelectDrawing(target.id);
       callbacksRef.current.onOpenDrawingSettings(target);
     };
@@ -1342,22 +1648,28 @@ export function ChartArea({
         e.preventDefault();
         draftRef.current = null;
         hoverStateRef.current.magnetPoint = null;
+        hoverStateRef.current.magnetPane = null;
         syncPrimitiveState();
         return;
       }
       if (activeToolRef.current !== 'cursor') return;
-      const rect = container.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      const coords = getCoords();
+      const paneHit = resolvePaneAtClientPoint(e.clientX, e.clientY);
+      if (!paneHit) {
+        setContextMenu(null);
+        return;
+      }
+      const coords = getCoordsForPane(paneHit);
       if (!coords) {
         setContextMenu(null);
         return;
       }
+      const paneDrawings = drawingsRef.current.filter((d) =>
+        isDrawingRenderedInPane(d, paneHit.paneId, timeframeRef.current)
+      );
       const hit = hitTestDrawings(
-        x,
-        y,
-        drawingsRef.current,
+        paneHit.localX,
+        paneHit.localY,
+        paneDrawings,
         coords,
         selectedIdRef.current,
         hideAllRef.current
@@ -1365,6 +1677,10 @@ export function ChartArea({
       if (hit) {
         e.preventDefault();
         e.stopPropagation();
+        const target = drawingsRef.current.find((d) => d.id === hit.drawingId);
+        if (target?.toolType === 'vertical_line') {
+          activeVerticalPaneRef.current = paneHit.paneId;
+        }
         callbacksRef.current.onSelectDrawing(hit.drawingId);
         setContextMenu({ x: e.clientX, y: e.clientY, drawingId: hit.drawingId });
       } else {
@@ -1377,6 +1693,7 @@ export function ChartArea({
         e.stopPropagation();
         draftRef.current = null;
         hoverStateRef.current.magnetPoint = null;
+        hoverStateRef.current.magnetPane = null;
         syncPrimitiveState();
       }
     };
@@ -1399,12 +1716,22 @@ export function ChartArea({
       window.removeEventListener('keydown', handleKeyDownCapture, true);
       chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
     };
-  }, [syncPrimitiveState]);
+  }, [getSeriesForPane, syncPrimitiveState]);
 
-  const selectedDrawing = useMemo(
-    () => drawings.find((d) => d.id === selectedDrawingId) ?? null,
-    [drawings, selectedDrawingId]
-  );
+  const selectedDrawing = useMemo(() => {
+    const found = drawings.find((d) => d.id === selectedDrawingId) ?? null;
+    if (!found) return null;
+    const pane = getDrawingPane(found);
+    if (
+      found.toolType !== 'vertical_line' &&
+      pane !== 'main' &&
+      found.timeframe &&
+      found.timeframe !== timeframe
+    ) {
+      return null;
+    }
+    return found;
+  }, [drawings, selectedDrawingId, timeframe]);
 
   const contextMenuDrawing = useMemo(
     () => (contextMenu ? drawings.find((d) => d.id === contextMenu.drawingId) ?? null : null),
@@ -1416,25 +1743,28 @@ export function ChartArea({
     let priceOffset = 0;
     let logPriceFactor: number | undefined;
     const chart = chartRef.current;
-    const series = mainSeriesRef.current;
+    const targetPane = getDrawingPane(drawing);
+    const series = getSeriesForPane(targetPane);
     const container = hostRef.current;
     if (chart && series && container) {
-      const pane0 = chart.panes()[0];
-      const height = pane0 ? pane0.getHeight() : container.clientHeight;
+      const paneHeight = series.getPane().getHeight() || container.clientHeight;
       const topPrice = series.coordinateToPrice(0);
-      const botPrice = series.coordinateToPrice(height);
+      const botPrice = series.coordinateToPrice(paneHeight);
       if (topPrice !== null && botPrice !== null) {
         const topNum = Number(topPrice);
         const botNum = Number(botPrice);
         priceOffset = Math.abs(topNum - botNum) * 0.03;
-        if (logScale && topNum > 0 && botNum > 0) {
+        if (targetPane === 'main' && logScale && topNum > 0 && botNum > 0) {
           const ratio = Math.abs(Math.log(topNum / botNum));
           logPriceFactor = Math.exp(Math.min(Math.max(ratio * 0.03, 0.015), 0.18));
         }
       }
     }
     if (priceOffset <= 0) {
-      priceOffset = Math.max(Math.abs(drawing.points[0]?.price ?? 1) * 0.015, 0.01);
+      priceOffset =
+        targetPane === 'rsi'
+          ? 3
+          : Math.max(Math.abs(drawing.points[0]?.price ?? 1) * 0.015, 0.01);
     }
     onCloneDrawing(drawing, barSec, priceOffset, logPriceFactor);
   };
@@ -1480,6 +1810,8 @@ export function ChartArea({
           id: makeDrawingId(),
           symbol,
           toolType: 'text',
+          pane: current.pane,
+          ...(current.timeframe ? { timeframe: current.timeframe } : {}),
           points: [current.point],
           style: { ...baseStyle, text: current.value },
           locked: false,

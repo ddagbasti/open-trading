@@ -3,11 +3,15 @@ import type { Candle, DrawingRecord } from '../shared/types';
 import {
   countBarsBetween,
   inferBarIntervalSeconds,
+  isDrawingRenderedInPane,
+  isDrawingVisibleInTimeframe,
   logicalToTime,
   snapToCandleOHLC,
+  snapToIndicatorValue,
   timeToLogical,
   type ChartCoordConverter,
 } from '../src/engine/drawingCoords';
+import { cloneDrawingRecord } from '../src/engine/drawingActions';
 import {
   createDrawingHistory,
   pushDrawingHistory,
@@ -28,7 +32,9 @@ import {
   createInitialPositionPoints,
   DEFAULT_FIB_LEVELS,
   formatDuration,
+  formatPaneValue,
   getDefaultDrawingStyle,
+  isToolAllowedInPane,
   sanitizeDefaultStyleForSave,
 } from '../src/engine/drawingTypes';
 
@@ -468,5 +474,167 @@ describe('Phase 5 — Fibonacci, Position Metrics, Defaults & Undo/Redo (T5.3 / 
     history = pushDrawingHistory(history, [d2]);
     expect(history.future).toHaveLength(0);
     expect(history.present.map((d) => d.id)).toEqual(['d2']);
+  });
+});
+
+describe('Indicator Pane Drawings — Permissions, Scoping, Magnet & Formatting', () => {
+  it('blocks FRVP/AVP on indicator panes while allowing all other tools including Long/Short', () => {
+    const indicatorPanes = ['volume', 'rsi', 'obv'] as const;
+    const allowedTools = [
+      'trend_line',
+      'horizontal_line',
+      'vertical_line',
+      'parallel_channel',
+      'fib_retracement',
+      'rectangle',
+      'long_position',
+      'short_position',
+      'measure',
+      'text',
+    ] as const;
+
+    for (const pane of indicatorPanes) {
+      expect(isToolAllowedInPane('frvp', pane)).toBe(false);
+      expect(isToolAllowedInPane('avp', pane)).toBe(false);
+      for (const tool of allowedTools) {
+        expect(isToolAllowedInPane(tool, pane)).toBe(true);
+      }
+    }
+
+    expect(isToolAllowedInPane('frvp', 'main')).toBe(true);
+    expect(isToolAllowedInPane('avp', 'main')).toBe(true);
+    expect(isToolAllowedInPane('cursor', 'main')).toBe(false);
+  });
+
+  it('scopes indicator drawings to their pane and timeframe while vertical_line spans all panes & timeframes', () => {
+    const candles = makeCandles(10, 3600);
+
+    const vLine = makeDrawing('v1', 'vertical_line', [{ time: candles[3].time, price: 100 }], {}, {
+      pane: 'main',
+    });
+    const rsiTrend1h = makeDrawing(
+      'r1',
+      'trend_line',
+      [
+        { time: candles[1].time, price: 30 },
+        { time: candles[5].time, price: 70 },
+      ],
+      {},
+      { pane: 'rsi', timeframe: '1h' }
+    );
+    const obvHLine1D = makeDrawing(
+      'o1',
+      'horizontal_line',
+      [{ time: candles[2].time, price: -25000 }],
+      {},
+      { pane: 'obv', timeframe: '1D' }
+    );
+    const mainTrend = makeDrawing('m1', 'trend_line', [
+      { time: candles[1].time, price: 100 },
+      { time: candles[5].time, price: 110 },
+    ]);
+
+    // Vertical line renders on all panes and all timeframes
+    for (const pane of ['main', 'volume', 'rsi', 'obv'] as const) {
+      expect(isDrawingRenderedInPane(vLine, pane, '15m')).toBe(true);
+      expect(isDrawingRenderedInPane(vLine, pane, '1D')).toBe(true);
+    }
+    expect(isDrawingVisibleInTimeframe(vLine, candles, 3600, '1W')).toBe(true);
+
+    // RSI trend line (1h) only renders on rsi pane when active timeframe is 1h
+    expect(isDrawingRenderedInPane(rsiTrend1h, 'rsi', '1h')).toBe(true);
+    expect(isDrawingRenderedInPane(rsiTrend1h, 'rsi', '1D')).toBe(false);
+    expect(isDrawingRenderedInPane(rsiTrend1h, 'obv', '1h')).toBe(false);
+    expect(isDrawingRenderedInPane(rsiTrend1h, 'main', '1h')).toBe(false);
+    expect(isDrawingVisibleInTimeframe(rsiTrend1h, candles, 3600, '1h')).toBe(true);
+    expect(isDrawingVisibleInTimeframe(rsiTrend1h, candles, 3600, '4h')).toBe(false);
+
+    // OBV line (1D) renders on obv pane on 1D only
+    expect(isDrawingRenderedInPane(obvHLine1D, 'obv', '1D')).toBe(true);
+    expect(isDrawingRenderedInPane(obvHLine1D, 'obv', '1h')).toBe(false);
+
+    // Main drawing renders on main across timeframes
+    expect(isDrawingRenderedInPane(mainTrend, 'main', '15m')).toBe(true);
+    expect(isDrawingRenderedInPane(mainTrend, 'main', '1W')).toBe(true);
+    expect(isDrawingRenderedInPane(mainTrend, 'volume', '1D')).toBe(false);
+  });
+
+  it('snaps magnet to indicator series values within pixel threshold', () => {
+    const candles = makeCandles(10, 3600);
+    // Use priceToY as indicator value-to-Y mapping (value 80..180 -> y 400..0)
+    const coords = makeMockCoords(candles, 3600);
+    const valuesByTime = new Map<number, number>([
+      [candles[4].time, 135],
+      [candles[5].time, 150],
+    ]);
+
+    const targetY = coords.priceToY(135)!;
+    const hit = snapToIndicatorValue(
+      4.15,
+      targetY + 8,
+      candles,
+      valuesByTime,
+      coords.priceToY,
+      coords.logicalToX,
+      32
+    );
+    expect(hit.snapped).toBe(true);
+    expect(hit.time).toBe(candles[4].time);
+    expect(hit.price).toBe(135);
+
+    const missFar = snapToIndicatorValue(
+      4.0,
+      targetY - 60,
+      candles,
+      valuesByTime,
+      coords.priceToY,
+      coords.logicalToX,
+      32
+    );
+    expect(missFar.snapped).toBe(false);
+
+    const missNoValue = snapToIndicatorValue(
+      2.0,
+      targetY,
+      candles,
+      valuesByTime,
+      coords.priceToY,
+      coords.logicalToX,
+      32
+    );
+    expect(missNoValue.snapped).toBe(false);
+  });
+
+  it('formats pane values appropriately and clones indicator drawings without log scaling', () => {
+    expect(formatPaneValue(64.237, 'rsi', false)).toBe('64.24');
+    expect(formatPaneValue(1_450_000, 'volume', false)).toBe('1.45M');
+    expect(formatPaneValue(-32_500, 'obv', false)).toBe('-32.5K');
+    expect(formatPaneValue(125.5, 'main', true)).toBe('$125.50');
+
+    const candles = makeCandles(15, 3600);
+    const obvTrend = makeDrawing(
+      'obv-clone-src',
+      'trend_line',
+      [
+        { time: candles[2].time, price: -500 },
+        { time: candles[5].time, price: 200 },
+      ],
+      {},
+      { pane: 'obv', timeframe: '1h' }
+    );
+    // Even if main chart has logScale: true, OBV clone uses linear offset and preserves negative values
+    const cloned = cloneDrawingRecord(obvTrend, [obvTrend], 3600, 100, {
+      logScale: true,
+      logPriceFactor: 1.5,
+      candles,
+    });
+    expect(cloned.pane).toBe('obv');
+    expect(cloned.timeframe).toBe('1h');
+    expect(cloned.points[0].price).toBeCloseTo(-400, 6);
+    expect(cloned.points[1].price).toBeCloseTo(300, 6);
+
+    // OBV initial position allows negative stop/target
+    const obvPosPts = createInitialPositionPoints('long', { time: BASE_TIME, price: 50 }, 500, 3600, true);
+    expect(obvPosPts[2].price).toBeCloseTo(0, 6);
   });
 });

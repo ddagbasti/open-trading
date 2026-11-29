@@ -169,10 +169,10 @@ describe('SQLite v1 -> v2 cache-cleanup migration', () => {
     (db1 as any).dirty = true;
     db1.close();
 
-    // Reopen -> migrates v1 -> v2, clears candles_cache, keeps drawings & app_state
+    // Reopen -> migrates v1 -> current schema (>=2), clears candles_cache, keeps drawings & app_state
     const db2 = new TradingDatabase(dbPath);
     await db2.init();
-    expect(SCHEMA_VERSION).toBe(2);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(2);
     expect(db2.getCachedCandles('BTCUSDT', '1W')).toHaveLength(0);
     expect(db2.listDrawingsBySymbol('BTCUSDT')).toHaveLength(1);
     expect(db2.getAppState('theme')).toBe('light');

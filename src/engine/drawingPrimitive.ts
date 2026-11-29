@@ -11,7 +11,7 @@ import type {
   SeriesType,
   Time,
 } from 'lightweight-charts';
-import type { Candle, DrawingRecord, ThemeMode, Timeframe } from '../../shared/types';
+import type { Candle, DrawingPaneId, DrawingRecord, ThemeMode, Timeframe } from '../../shared/types';
 import {
   countBarsBetween,
   createChartCoordConverter,
@@ -32,6 +32,7 @@ import {
   computePositionMetrics,
   formatDrawingPrice,
   formatDuration,
+  formatPaneValue,
   type FibLevelConfig,
   type LineStyleType,
 } from './drawingTypes';
@@ -42,6 +43,8 @@ import {
 } from './volumeProfile';
 
 export interface DrawingOverlayState {
+  paneId: DrawingPaneId;
+  verticalHandlePane?: DrawingPaneId | null;
   drawings: DrawingRecord[];
   draftDrawing: DrawingRecord | null;
   selectedId: string | null;
@@ -224,7 +227,10 @@ class DrawingsPaneRenderer implements IPrimitivePaneRenderer {
     state: DrawingOverlayState,
     isDraft: boolean
   ): void {
-    if (!isDraft && !isDrawingVisibleInTimeframe(drawing, state.candles, coords.barIntervalSec)) {
+    if (
+      !isDraft &&
+      !isDrawingVisibleInTimeframe(drawing, state.candles, coords.barIntervalSec, state.timeframe)
+    ) {
       return;
     }
     const pts = drawing.points;
@@ -460,7 +466,7 @@ class DrawingsPaneRenderer implements IPrimitivePaneRenderer {
 
           if (showLabels) {
             ctx.fillStyle = lvl.color;
-            const text = `${lvl.level} (${formatDrawingPrice(lvl.price, state.isUsd)})`;
+            const text = `${lvl.level} (${formatPaneValue(lvl.price, state.paneId, state.isUsd)})`;
             const labelX = Math.max(4, leftX + 4);
             ctx.fillText(text, labelX, lvl.y - 2);
           }
@@ -546,7 +552,7 @@ class DrawingsPaneRenderer implements IPrimitivePaneRenderer {
         );
         const dur = formatDuration(Math.abs(pts[1].time - pts[0].time));
         const sign = diff >= 0 ? '+' : '-';
-        const line1 = `${sign}${formatDrawingPrice(Math.abs(diff), state.isUsd)} (${diff >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
+        const line1 = `${sign}${formatPaneValue(Math.abs(diff), state.paneId, state.isUsd)} (${diff >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
         const line2 = `${bars} bars, ${dur}`;
 
         ctx.font = '600 11px -apple-system, BlinkMacSystemFont, sans-serif';
@@ -694,9 +700,9 @@ class DrawingsPaneRenderer implements IPrimitivePaneRenderer {
         );
 
         const midX = (left + right) / 2;
-        const targetText = `Target: ${formatDrawingPrice(m.target, state.isUsd)} (+${m.rewardPercentMove.toFixed(2)}%) · +$${m.estimatedProfit.toFixed(2)}`;
+        const targetText = `Target: ${formatPaneValue(m.target, state.paneId, state.isUsd)} (+${m.rewardPercentMove.toFixed(2)}%) · +$${m.estimatedProfit.toFixed(2)}`;
         const entryText = `R:R ${m.rrRatio.toFixed(2)} · Qty: ${formatQty(m.qty)} · Risk ${riskPercent}% ($${m.riskAmount.toFixed(0)})`;
-        const stopText = `Stop: ${formatDrawingPrice(m.stop, state.isUsd)} (-${m.riskPercentMove.toFixed(2)}%) · -$${m.estimatedLoss.toFixed(2)}`;
+        const stopText = `Stop: ${formatPaneValue(m.stop, state.paneId, state.isUsd)} (-${m.riskPercentMove.toFixed(2)}%) · -$${m.estimatedLoss.toFixed(2)}`;
 
         this.drawPositionBadge(ctx, targetText, midX, isLong ? yTarget - 22 : yTarget + 4, profitColor, coords.width);
         this.drawPositionBadge(ctx, entryText, midX, yEntry - 10, '#363a45', coords.width);
@@ -915,7 +921,15 @@ class DrawingsPaneRenderer implements IPrimitivePaneRenderer {
     }
 
     // Draw control handles when selected, hovered, or drafting
-    if (isSelected || isHovered || isDraft) {
+    const showVerticalHandle =
+      drawing.toolType !== 'vertical_line' ||
+      isHovered ||
+      isDraft ||
+      (isSelected &&
+        (state.verticalHandlePane
+          ? state.paneId === state.verticalHandlePane
+          : state.paneId === 'main'));
+    if ((isSelected || isHovered || isDraft) && showVerticalHandle) {
       const handles = getDrawingHandles(drawing, coords);
       const isLocked = drawing.locked || state.lockAll;
       ctx.setLineDash([]);
@@ -1066,7 +1080,10 @@ export class DrawingOverlayPrimitive implements ISeriesPrimitive<Time> {
 
     for (const d of candidates) {
       if (!d.visible) continue;
-      if (d !== state.draftDrawing && !isDrawingVisibleInTimeframe(d, state.candles, barIntervalSec)) {
+      if (
+        d !== state.draftDrawing &&
+        !isDrawingVisibleInTimeframe(d, state.candles, barIntervalSec, state.timeframe)
+      ) {
         continue;
       }
 
@@ -1076,7 +1093,7 @@ export class DrawingOverlayPrimitive implements ISeriesPrimitive<Time> {
           nextPriceViews.push(
             new SimpleAxisView(
               Number(y),
-              formatDrawingPrice(d.points[0].price, state.isUsd),
+              formatPaneValue(d.points[0].price, state.paneId, state.isUsd),
               String(d.style.color ?? '#2962ff')
             )
           );
@@ -1095,7 +1112,7 @@ export class DrawingOverlayPrimitive implements ISeriesPrimitive<Time> {
           nextPriceViews.push(
             new SimpleAxisView(
               Number(yTarget),
-              formatDrawingPrice(d.points[1].price, state.isUsd),
+              formatPaneValue(d.points[1].price, state.paneId, state.isUsd),
               String(d.style.profitColor ?? '#089981')
             )
           );
@@ -1104,7 +1121,7 @@ export class DrawingOverlayPrimitive implements ISeriesPrimitive<Time> {
           nextPriceViews.push(
             new SimpleAxisView(
               Number(yEntry),
-              formatDrawingPrice(d.points[0].price, state.isUsd),
+              formatPaneValue(d.points[0].price, state.paneId, state.isUsd),
               '#4c525e'
             )
           );
@@ -1113,14 +1130,14 @@ export class DrawingOverlayPrimitive implements ISeriesPrimitive<Time> {
           nextPriceViews.push(
             new SimpleAxisView(
               Number(yStop),
-              formatDrawingPrice(d.points[2].price, state.isUsd),
+              formatPaneValue(d.points[2].price, state.paneId, state.isUsd),
               String(d.style.stopColor ?? '#f23645')
             )
           );
         }
       }
 
-      if (d.toolType === 'vertical_line' && d.points.length >= 1) {
+      if (d.toolType === 'vertical_line' && d.points.length >= 1 && state.paneId === 'main') {
         const logical = timeToLogical(d.points[0].time, state.candles, barIntervalSec);
         const x = logical !== null ? interpolateLogicalToX(timeScale, logical) : null;
         if (x !== null && Number.isFinite(x)) {

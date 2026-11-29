@@ -3,6 +3,7 @@ import { ChevronDown, Plus, RotateCcw, SlidersHorizontal, Trash2, X } from 'luci
 import {
   DRAWING_TOOLS,
   type DrawableToolId,
+  type DrawingPaneId,
   type DrawingPoint,
   type DrawingRecord,
   type DrawingTemplateRecord,
@@ -11,11 +12,19 @@ import { applyTemplateStyle, toHexColor } from '../engine/drawingActions';
 import {
   computePositionMetrics,
   DEFAULT_FIB_LEVELS,
-  formatDrawingPrice,
+  formatPaneValue,
   getDefaultDrawingStyle,
+  getDrawingPane,
   type FibLevelConfig,
   type LineStyleType,
 } from '../engine/drawingTypes';
+
+const PANE_TITLE_LABELS: Record<DrawingPaneId, string> = {
+  main: 'Main',
+  volume: 'Volume',
+  rsi: 'RSI',
+  obv: 'OBV',
+};
 
 interface DrawingSettingsModalProps {
   drawing: DrawingRecord | null;
@@ -98,7 +107,12 @@ export function DrawingSettingsModal({
   }
 
   const tool = drawing.toolType;
+  const pane = getDrawingPane(drawing);
   const toolLabel = DRAWING_TOOLS.find((t) => t.id === tool)?.label ?? tool;
+  const paneSuffix =
+    tool !== 'vertical_line' && pane !== 'main'
+      ? ` (${PANE_TITLE_LABELS[pane]}${drawing.timeframe ? ` · ${drawing.timeframe}` : ''})`
+      : '';
 
   const patchStyle = (patch: Record<string, unknown>) => {
     setDraftStyle((prev) => ({ ...prev, ...patch }));
@@ -242,7 +256,9 @@ export function DrawingSettingsModal({
         <div className="modal-header">
           <div className="modal-title">
             <SlidersHorizontal size={16} />
-            <span>{toolLabel} Settings</span>
+            <span>
+              {toolLabel} Settings{paneSuffix}
+            </span>
           </div>
           <button type="button" className="tv-btn icon-only" onClick={onClose} title="Close">
             <X size={16} />
@@ -295,7 +311,7 @@ export function DrawingSettingsModal({
                     />
                   </label>
                   <label className="ind-field">
-                    <span>Price Level</span>
+                    <span>{pane === 'main' ? 'Price Level' : 'Value Level'}</span>
                     <input
                       type="number"
                       step="any"
@@ -726,11 +742,11 @@ export function DrawingSettingsModal({
                         <span className="db-info-label">Est. Profit / Loss</span>
                         <span>
                           <strong style={{ color: 'var(--tv-bull)' }}>
-                            +{formatDrawingPrice(posMetrics.estimatedProfit, isUsd)}
+                            +{formatPaneValue(posMetrics.estimatedProfit, pane, isUsd)}
                           </strong>
                           {' / '}
                           <strong style={{ color: 'var(--tv-bear)' }}>
-                            -{formatDrawingPrice(posMetrics.estimatedLoss, isUsd)}
+                            -{formatPaneValue(posMetrics.estimatedLoss, pane, isUsd)}
                           </strong>
                         </span>
                       </div>

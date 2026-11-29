@@ -1,6 +1,8 @@
 import type {
   DrawableToolId,
+  DrawingPaneId,
   DrawingPoint,
+  DrawingRecord,
   DrawingToolId,
 } from '../../shared/types';
 
@@ -240,6 +242,20 @@ export function isSupportedDrawingTool(tool: DrawingToolId): boolean {
   return SUPPORTED_DRAWING_TOOLS.has(tool);
 }
 
+export function getDrawingPane(drawing: Pick<DrawingRecord, 'pane'>): DrawingPaneId {
+  return drawing.pane ?? 'main';
+}
+
+export function isToolAllowedInPane(tool: DrawingToolId, pane: DrawingPaneId): boolean {
+  if (!isSupportedDrawingTool(tool)) {
+    return false;
+  }
+  if (pane !== 'main' && (tool === 'frvp' || tool === 'avp')) {
+    return false;
+  }
+  return true;
+}
+
 export function isPhase5SupportedTool(tool: DrawingToolId): boolean {
   return isSupportedDrawingTool(tool);
 }
@@ -410,7 +426,8 @@ export function createInitialPositionPoints(
   side: 'long' | 'short',
   entryPoint: DrawingPoint,
   visiblePriceSpan: number,
-  barIntervalSec: number
+  barIntervalSec: number,
+  allowNegative = false
 ): DrawingPoint[] {
   const entry = entryPoint.price;
   const riskDist =
@@ -419,15 +436,14 @@ export function createInitialPositionPoints(
       : Math.max(Math.abs(entry) * 0.02, 0.01);
   const rewardDist = riskDist * 2;
   const endTime = Math.round(entryPoint.time + Math.max(barIntervalSec, 60) * 18);
+  const minPositive = !allowNegative && entry > 0 ? entry * 0.0001 : -Infinity;
 
   if (side === 'long') {
-    const minPositive = entry > 0 ? entry * 0.0001 : -Infinity;
     const stop = Math.max(entry - riskDist, minPositive);
     const target = entry + rewardDist;
     return [entryPoint, { time: endTime, price: target }, { time: endTime, price: stop }];
   }
 
-  const minPositive = entry > 0 ? entry * 0.0001 : -Infinity;
   const target = Math.max(entry - rewardDist, minPositive);
   const stop = entry + riskDist;
   return [entryPoint, { time: endTime, price: target }, { time: endTime, price: stop }];
@@ -451,6 +467,32 @@ export function formatDuration(seconds: number): string {
   const months = Math.floor(days / 30);
   const remDays = days % 30;
   return remDays > 0 ? `${months}mo ${remDays}d` : `${months}mo`;
+}
+
+export function formatCompactVolume(val: number): string {
+  if (!Number.isFinite(val)) return '—';
+  const sign = val < 0 ? '-' : '';
+  const abs = Math.abs(val);
+  if (abs >= 1_000_000_000_000) return `${sign}${(abs / 1_000_000_000_000).toFixed(2)}T`;
+  if (abs >= 1_000_000_000) return `${sign}${(abs / 1_000_000_000).toFixed(2)}B`;
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
+  return `${sign}${abs.toFixed(0)}`;
+}
+
+export function formatPaneValue(
+  value: number,
+  pane: DrawingPaneId,
+  isUsd: boolean
+): string {
+  if (!Number.isFinite(value)) return '—';
+  if (pane === 'main') {
+    return formatDrawingPrice(value, isUsd);
+  }
+  if (pane === 'rsi') {
+    return value.toFixed(2);
+  }
+  return formatCompactVolume(value);
 }
 
 export function formatDrawingPrice(price: number, isUsd: boolean): string {

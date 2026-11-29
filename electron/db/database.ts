@@ -7,6 +7,7 @@ import type {
   DbStatus,
   DrawableToolId,
   DrawingDefaultRecord,
+  DrawingPaneId,
   DrawingPoint,
   DrawingRecord,
   DrawingTemplateRecord,
@@ -48,6 +49,13 @@ function resolveSqlWasmPath(): string {
   }
 
   throw new Error('Unable to locate sql-wasm.wasm for SQLite initialization');
+}
+
+function normalizeDrawingPane(raw: unknown): DrawingPaneId {
+  if (raw === 'volume' || raw === 'rsi' || raw === 'obv' || raw === 'main') {
+    return raw;
+  }
+  return 'main';
 }
 
 function parseJson<T>(raw: unknown, fallback: T): T {
@@ -115,6 +123,20 @@ export class TradingDatabase {
     const prevVersion = versionRow ? Number(versionRow.value) : 0;
     if (Number.isFinite(prevVersion) && prevVersion > 0 && prevVersion < 2) {
       database.run('DELETE FROM candles_cache;');
+      this.dirty = true;
+    }
+
+    const drawingCols = this.queryAll<{ name: string }>(
+      database,
+      'PRAGMA table_info(drawings);'
+    );
+    const colNames = new Set(drawingCols.map((c) => c.name));
+    if (!colNames.has('pane')) {
+      database.run("ALTER TABLE drawings ADD COLUMN pane TEXT NOT NULL DEFAULT 'main';");
+      this.dirty = true;
+    }
+    if (!colNames.has('timeframe')) {
+      database.run('ALTER TABLE drawings ADD COLUMN timeframe TEXT;');
       this.dirty = true;
     }
 
@@ -373,6 +395,8 @@ export class TradingDatabase {
       id: string;
       symbol: string;
       tool_type: string;
+      pane: string | null;
+      timeframe: string | null;
       points_json: string;
       style_json: string;
       locked: number;
@@ -384,29 +408,44 @@ export class TradingDatabase {
       symbol,
     ]);
 
-    return rows.map((row) => ({
-      id: row.id,
-      symbol: row.symbol,
-      toolType: row.tool_type as DrawableToolId,
-      points: parseJson<DrawingPoint[]>(row.points_json, []),
-      style: parseJson<Record<string, unknown>>(row.style_json, {}),
-      locked: row.locked === 1,
-      visible: row.visible === 1,
-      zIndex: Number(row.z_index),
-      createdAt: Number(row.created_at),
-      updatedAt: Number(row.updated_at),
-    }));
+    return rows.map((row) => {
+      const pane = normalizeDrawingPane(row.pane);
+      const record: DrawingRecord = {
+        id: row.id,
+        symbol: row.symbol,
+        toolType: row.tool_type as DrawableToolId,
+        pane,
+        points: parseJson<DrawingPoint[]>(row.points_json, []),
+        style: parseJson<Record<string, unknown>>(row.style_json, {}),
+        locked: row.locked === 1,
+        visible: row.visible === 1,
+        zIndex: Number(row.z_index),
+        createdAt: Number(row.created_at),
+        updatedAt: Number(row.updated_at),
+      };
+      if (typeof row.timeframe === 'string' && row.timeframe.length > 0) {
+        record.timeframe = row.timeframe as Timeframe;
+      }
+      return record;
+    });
   }
 
   upsertDrawing(drawing: DrawingRecord): void {
     const database = this.getDatabase();
+    const pane = drawing.toolType === 'vertical_line' ? 'main' : normalizeDrawingPane(drawing.pane);
+    const tf =
+      drawing.toolType === 'vertical_line' || pane === 'main'
+        ? null
+        : (drawing.timeframe ?? null);
     database.run(
       `INSERT INTO drawings (
-        id, symbol, tool_type, points_json, style_json, locked, visible, z_index, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, symbol, tool_type, pane, timeframe, points_json, style_json, locked, visible, z_index, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         symbol = excluded.symbol,
         tool_type = excluded.tool_type,
+        pane = excluded.pane,
+        timeframe = excluded.timeframe,
         points_json = excluded.points_json,
         style_json = excluded.style_json,
         locked = excluded.locked,
@@ -417,6 +456,8 @@ export class TradingDatabase {
         drawing.id,
         drawing.symbol,
         drawing.toolType,
+        pane,
+        tf,
         JSON.stringify(drawing.points),
         JSON.stringify(drawing.style),
         drawing.locked ? 1 : 0,
@@ -434,15 +475,23 @@ export class TradingDatabase {
       database.run('DELETE FROM drawings WHERE symbol = ?;', [symbol]);
       const stmt = database.prepare(
         `INSERT INTO drawings (
-          id, symbol, tool_type, points_json, style_json, locked, visible, z_index, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
+          id, symbol, tool_type, pane, timeframe, points_json, style_json, locked, visible, z_index, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
       );
       try {
         for (const drawing of drawings) {
+          const pane =
+            drawing.toolType === 'vertical_line' ? 'main' : normalizeDrawingPane(drawing.pane);
+          const tf =
+            drawing.toolType === 'vertical_line' || pane === 'main'
+              ? null
+              : (drawing.timeframe ?? null);
           stmt.run([
             drawing.id,
             symbol,
             drawing.toolType,
+            pane,
+            tf,
             JSON.stringify(drawing.points),
             JSON.stringify(drawing.style),
             drawing.locked ? 1 : 0,

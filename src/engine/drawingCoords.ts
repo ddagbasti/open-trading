@@ -1,5 +1,5 @@
 import type { IChartApi, ISeriesApi, Logical, SeriesType } from 'lightweight-charts';
-import type { Candle, DrawingRecord, Timeframe } from '../../shared/types';
+import type { Candle, DrawingPaneId, DrawingRecord, Timeframe } from '../../shared/types';
 
 export const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
   '15m': 900,
@@ -186,6 +186,45 @@ export function snapToCandleOHLC(
   };
 }
 
+export function snapToIndicatorValue(
+  cursorLogical: number,
+  cursorY: number,
+  candles: Candle[],
+  valuesByTime: ReadonlyMap<number, number>,
+  valueToY: (value: number) => number | null,
+  logicalToX: (logical: number) => number | null,
+  thresholdPx = 32
+): MagnetSnapResult {
+  if (!Number.isFinite(cursorLogical) || !Number.isFinite(cursorY) || candles.length === 0) {
+    return { snapped: false };
+  }
+
+  const idx = Math.round(cursorLogical);
+  if (idx < 0 || idx >= candles.length) {
+    return { snapped: false };
+  }
+
+  const candle = candles[idx];
+  const val = valuesByTime.get(candle.time);
+  if (val === undefined || !Number.isFinite(val)) {
+    return { snapped: false };
+  }
+
+  const y = valueToY(val);
+  if (y === null || !Number.isFinite(y) || Math.abs(y - cursorY) > thresholdPx) {
+    return { snapped: false };
+  }
+
+  const x = logicalToX(idx);
+  return {
+    snapped: true,
+    time: candle.time,
+    price: val,
+    x: x !== null && Number.isFinite(x) ? x : undefined,
+    y,
+  };
+}
+
 export interface ChartCoordConverter {
   timeToX: (time: number) => number | null;
   xToTime: (x: number, snapToBar?: boolean) => number | null;
@@ -197,6 +236,7 @@ export interface ChartCoordConverter {
   height: number;
   barIntervalSec: number;
   candles: Candle[];
+  timeframe?: Timeframe;
 }
 
 /**
@@ -229,18 +269,27 @@ export function interpolateLogicalToX(
 
 /**
  * Determines whether a drawing should be rendered/interactive in the current timeframe:
- * - Only Volume Profile tools (`frvp`, `avp`) are hidden when their earliest anchor
- *   timestamp precedes the oldest loaded candle in the active timeframe.
- * - `frvp` is additionally hidden on higher timeframes when its selected span is < 1 bar.
- * - All other drawing tools remain visible across all timeframes.
+ * - Vertical lines (`vertical_line`) remain visible across all timeframes and panes.
+ * - Indicator-pane drawings (`volume`, `rsi`, `obv`) are visible only in the timeframe they were drawn in.
+ * - Volume Profile tools (`frvp`, `avp`) are hidden when their earliest anchor
+ *   timestamp precedes the oldest loaded candle in the active timeframe, or when `frvp` spans < 1 bar.
+ * - All other main-chart drawing tools remain visible across all timeframes.
  */
 export function isDrawingVisibleInTimeframe(
   drawing: DrawingRecord,
   candles: Candle[],
-  barIntervalSec: number
+  barIntervalSec: number,
+  activeTimeframe?: Timeframe
 ): boolean {
   if (candles.length === 0) {
     return false;
+  }
+  if (drawing.toolType === 'vertical_line') {
+    return true;
+  }
+  const pane = drawing.pane ?? 'main';
+  if (pane !== 'main') {
+    return !activeTimeframe || !drawing.timeframe || drawing.timeframe === activeTimeframe;
   }
   if (drawing.toolType !== 'frvp' && drawing.toolType !== 'avp') {
     return true;
@@ -267,6 +316,28 @@ export function isDrawingVisibleInTimeframe(
     }
   }
 
+  return true;
+}
+
+/**
+ * Determines whether a drawing belongs to `pane` (with `vertical_line` rendered across all panes)
+ * and matches `activeTimeframe` for indicator-pane drawings.
+ */
+export function isDrawingRenderedInPane(
+  drawing: DrawingRecord,
+  pane: DrawingPaneId,
+  activeTimeframe?: Timeframe
+): boolean {
+  if (drawing.toolType === 'vertical_line') {
+    return true;
+  }
+  const drawingPane = drawing.pane ?? 'main';
+  if (drawingPane !== pane) {
+    return false;
+  }
+  if (pane !== 'main' && activeTimeframe && drawing.timeframe && drawing.timeframe !== activeTimeframe) {
+    return false;
+  }
   return true;
 }
 
@@ -323,5 +394,6 @@ export function createChartCoordConverter(
     height,
     barIntervalSec,
     candles,
+    timeframe,
   };
 }

@@ -233,4 +233,101 @@ describe('TradingDatabase (Phase 2)', () => {
     expect(customEma?.visible).toBe(false);
     db2.close();
   });
+
+  it('persists drawing pane/timeframe, normalizes vertical_line to main, and migrates v2 drawings table', async () => {
+    const dbPath = createTempDbPath('pane-migration.db');
+    const db1 = new TradingDatabase(dbPath);
+    await db1.init();
+
+    const rsiDrawing: DrawingRecord = {
+      id: 'drw-rsi-1',
+      symbol: 'BTCUSDT',
+      toolType: 'trend_line',
+      pane: 'rsi',
+      timeframe: '4h',
+      points: [
+        { time: 1700000000, price: 32.5 },
+        { time: 1700100000, price: 68.2 },
+      ],
+      style: { color: '#2962ff' },
+      locked: false,
+      visible: true,
+      zIndex: 1,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const vLineDrawing: DrawingRecord = {
+      id: 'drw-vline-1',
+      symbol: 'BTCUSDT',
+      toolType: 'vertical_line',
+      pane: 'obv',
+      timeframe: '1h',
+      points: [{ time: 1700050000, price: 100 }],
+      style: { color: '#ff9800' },
+      locked: false,
+      visible: true,
+      zIndex: 2,
+      createdAt: 1100,
+      updatedAt: 1100,
+    };
+
+    db1.upsertDrawing(rsiDrawing);
+    db1.upsertDrawing(vLineDrawing);
+    db1.close();
+
+    const db2 = new TradingDatabase(dbPath);
+    await db2.init();
+    const loaded = db2.listDrawingsBySymbol('BTCUSDT');
+    expect(loaded).toHaveLength(2);
+
+    const loadedRsi = loaded.find((d) => d.id === 'drw-rsi-1')!;
+    expect(loadedRsi.pane).toBe('rsi');
+    expect(loadedRsi.timeframe).toBe('4h');
+
+    const loadedVline = loaded.find((d) => d.id === 'drw-vline-1')!;
+    expect(loadedVline.pane).toBe('main');
+    expect(loadedVline.timeframe).toBeUndefined();
+    db2.close();
+
+    // Simulate a legacy v2 database whose drawings table lacks pane & timeframe columns
+    const initSqlJs = (await import('sql.js')).default;
+    const sql = await initSqlJs({
+      locateFile: () => path.resolve(process.cwd(), 'node_modules/sql.js/dist/sql-wasm.wasm'),
+    });
+    const legacyDbPath = createTempDbPath('legacy-v2.db');
+    const rawDb = new sql.Database();
+    rawDb.run(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('version', '2');
+      CREATE TABLE drawings (
+        id TEXT PRIMARY KEY,
+        symbol TEXT NOT NULL,
+        tool_type TEXT NOT NULL,
+        points_json TEXT NOT NULL,
+        style_json TEXT NOT NULL,
+        locked INTEGER NOT NULL DEFAULT 0,
+        visible INTEGER NOT NULL DEFAULT 1,
+        z_index INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO drawings (id, symbol, tool_type, points_json, style_json, locked, visible, z_index, created_at, updated_at)
+      VALUES ('legacy-1', 'XU100.IS', 'horizontal_line', '[{"time":1700000000,"price":9500}]', '{"color":"#2962ff"}', 0, 1, 0, 100, 100);
+      CREATE TABLE candles_cache (symbol TEXT NOT NULL, timeframe TEXT NOT NULL, time INTEGER NOT NULL, open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL NOT NULL, PRIMARY KEY (symbol, timeframe, time));
+      INSERT INTO candles_cache VALUES ('XU100.IS', '1D', 1700000000, 1, 2, 1, 2, 100);
+    `);
+    const fsModule = await import('node:fs');
+    fsModule.writeFileSync(legacyDbPath, Buffer.from(rawDb.export()));
+    rawDb.close();
+
+    const migrated = new TradingDatabase(legacyDbPath);
+    await migrated.init();
+    const migratedDrawings = migrated.listDrawingsBySymbol('XU100.IS');
+    expect(migratedDrawings).toHaveLength(1);
+    expect(migratedDrawings[0].pane).toBe('main');
+    expect(migratedDrawings[0].timeframe).toBeUndefined();
+    // Ensure v2->v3 migration did not wipe cached candles
+    expect(migrated.getCachedCandles('XU100.IS', '1D')).toHaveLength(1);
+    migrated.close();
+  });
 });

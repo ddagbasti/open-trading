@@ -18,18 +18,29 @@ import {
 import { isUsdTrySymbol } from '../../shared/symbolUtils';
 import {
   DRAWING_TOOLS,
+  type DrawingPaneId,
   type DrawingRecord,
   type MarketType,
   type Quote,
+  type Timeframe,
   type WatchlistData,
 } from '../../shared/types';
+import { getDrawingPane } from '../engine/drawingTypes';
 import { DrawingToolIcon } from './icons/DrawingToolIcons';
 
 export type SidebarTab = 'watchlist' | 'object_tree';
 
+const PANE_LABEL_MAP: Record<DrawingPaneId, string> = {
+  main: 'Main',
+  volume: 'VOL',
+  rsi: 'RSI',
+  obv: 'OBV',
+};
+
 interface RightSidebarProps {
   activeTab: SidebarTab;
   selectedSymbol: string;
+  timeframe: Timeframe;
   watchlist: WatchlistData;
   quotes: Record<string, Quote>;
   drawings: DrawingRecord[];
@@ -78,6 +89,7 @@ function formatPrice(price: number, symbol: string): string {
 export function RightSidebar({
   activeTab,
   selectedSymbol,
+  timeframe,
   watchlist,
   quotes,
   drawings,
@@ -527,6 +539,18 @@ export function RightSidebar({
               <div className="object-tree-list">
                 {[...drawings].reverse().map((drawing) => {
                   const meta = DRAWING_TOOLS.find((t) => t.id === drawing.toolType);
+                  const pane = getDrawingPane(drawing);
+                  const isIndicatorPane =
+                    drawing.toolType !== 'vertical_line' && pane !== 'main';
+                  const isOtherTimeframe =
+                    isIndicatorPane &&
+                    Boolean(drawing.timeframe) &&
+                    drawing.timeframe !== timeframe;
+                  const paneBadge = isIndicatorPane
+                    ? drawing.timeframe
+                      ? `${PANE_LABEL_MAP[pane]} · ${drawing.timeframe}`
+                      : PANE_LABEL_MAP[pane]
+                    : '';
                   const subText =
                     drawing.toolType === 'horizontal_line' && drawing.style.label
                       ? String(drawing.style.label)
@@ -538,7 +562,14 @@ export function RightSidebar({
                       key={drawing.id}
                       className={`object-tree-row ${
                         selectedDrawingId === drawing.id ? 'is-active' : ''
-                      } ${!drawing.visible ? 'is-hidden' : ''}`}
+                      } ${!drawing.visible ? 'is-hidden' : ''} ${
+                        isOtherTimeframe ? 'is-other-tf' : ''
+                      }`}
+                      title={
+                        isOtherTimeframe
+                          ? `Drawn on ${drawing.timeframe} timeframe (${PANE_LABEL_MAP[pane]})`
+                          : undefined
+                      }
                       onClick={() => onSelectDrawing(drawing.id)}
                       onDoubleClick={() => onOpenDrawingSettings(drawing)}
                     >
@@ -546,7 +577,18 @@ export function RightSidebar({
                         <DrawingToolIcon tool={drawing.toolType} size={16} />
                       </span>
                       <div className="object-tree-info">
-                        <span className="object-tree-name">{meta?.label ?? drawing.toolType}</span>
+                        <div className="object-tree-title-line">
+                          <span className="object-tree-name">{meta?.label ?? drawing.toolType}</span>
+                          {paneBadge && (
+                            <span
+                              className={`object-tree-pane-badge ${
+                                isOtherTimeframe ? 'is-other-tf' : ''
+                              }`}
+                            >
+                              {paneBadge}
+                            </span>
+                          )}
+                        </div>
                         {subText && <span className="object-tree-sub">{subText}</span>}
                       </div>
                       <div

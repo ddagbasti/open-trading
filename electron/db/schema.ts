@@ -3,7 +3,7 @@ import type {
   MarketType,
 } from '../../shared/types';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const REQUIRED_TABLES = [
   'drawings',
@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS drawings (
   id TEXT PRIMARY KEY,
   symbol TEXT NOT NULL,
   tool_type TEXT NOT NULL,
+  pane TEXT NOT NULL DEFAULT 'main',
+  timeframe TEXT,
   points_json TEXT NOT NULL,
   style_json TEXT NOT NULL,
   locked INTEGER NOT NULL DEFAULT 0,

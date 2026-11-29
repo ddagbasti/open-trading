@@ -388,7 +388,7 @@ export function IndicatorsModal({
           {volume && (
             <div className="indicator-section">
               <div className="indicator-section-header">
-                <span>Volume (Overlay)</span>
+                <span>Volume</span>
                 <button
                   className="tv-btn"
                   onClick={() => void onUpsert({ ...volume, visible: !volume.visible })}

@@ -43,7 +43,7 @@ import {
   undoDrawingHistory,
   type DrawingHistoryState,
 } from './engine/drawingHistory';
-import { sanitizeDefaultStyleForSave } from './engine/drawingTypes';
+import { getDrawingPane, sanitizeDefaultStyleForSave } from './engine/drawingTypes';
 import { computeWatchlistReorder } from './engine/watchlistUtils';
 
 const FALLBACK_WATCHLIST: WatchlistData = {
@@ -681,8 +681,9 @@ export function App() {
       priceOffset: number,
       logPriceFactor?: number
     ) => {
+      const sourcePane = getDrawingPane(source);
       const cloned = cloneDrawingRecord(source, drawings, barIntervalSec, priceOffset, {
-        logScale,
+        logScale: sourcePane === 'main' ? logScale : false,
         logPriceFactor: logPriceFactor ?? computeDefaultCloneLogFactor(candles),
         candles,
       });
@@ -766,9 +767,19 @@ export function App() {
         }
         e.preventDefault();
         const barIntervalSec = inferBarIntervalSeconds(candles, timeframe);
-        const priceOffset = computeDefaultClonePriceOffset(copied, candles);
-        const cloned = cloneDrawingRecord(copied, drawings, barIntervalSec, priceOffset, {
-          logScale,
+        const copiedPane = getDrawingPane(copied);
+        const priceOffset =
+          copiedPane === 'main'
+            ? computeDefaultClonePriceOffset(copied, candles)
+            : copiedPane === 'rsi'
+              ? 3
+              : Math.max(Math.abs(copied.points[0]?.price ?? 100) * 0.05, 1);
+        const pastedSource: DrawingRecord =
+          copied.toolType !== 'vertical_line' && copiedPane !== 'main'
+            ? { ...copied, timeframe }
+            : copied;
+        const cloned = cloneDrawingRecord(pastedSource, drawings, barIntervalSec, priceOffset, {
+          logScale: copiedPane === 'main' ? logScale : false,
           logPriceFactor: computeDefaultCloneLogFactor(candles),
           candles,
         });
@@ -840,6 +851,20 @@ export function App() {
         onTimeframeChange={(nextTf) => {
           setTimeframe(nextTf);
           persistState('activeTimeframe', nextTf);
+          setSelectedDrawingId((sel) => {
+            if (!sel) return null;
+            const target = drawings.find((d) => d.id === sel);
+            if (
+              target &&
+              target.toolType !== 'vertical_line' &&
+              getDrawingPane(target) !== 'main' &&
+              target.timeframe &&
+              target.timeframe !== nextTf
+            ) {
+              return null;
+            }
+            return sel;
+          });
         }}
         onChartTypeChange={(nextType) => {
           setChartType(nextType);
@@ -944,6 +969,7 @@ export function App() {
           <RightSidebar
             activeTab={sidebarTab}
             selectedSymbol={symbol}
+            timeframe={timeframe}
             watchlist={watchlist}
             quotes={quotes}
             drawings={drawings}
